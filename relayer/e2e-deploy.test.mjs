@@ -286,3 +286,19 @@ test('BR2-3: e2e scripts require 0600 keystore and password files', async (t) =>
   assert.throws(() => readE2eKeystore(f.ks, f.pw), /encrypted keystore/);
   assert.equal(f.sent, 0);
 });
+
+test('BR2-4: deploy refuses zero or invalid timelock delay and requires explicit admin and guardian', async (t) => {
+  const f = await fixture(t);
+  const ok = await f.deploy();
+  assert.equal(ok.status, 0, ok.out);
+  assert.equal(ok.forge.split('|').slice(3, 6).join('|'), [ADMIN, GUARDIAN, '60'].join('|'));
+
+  for (const delay of ['0', '00', '', '-1', '1.5', 'abc']) {
+    refused(await f.deploy({ TIMELOCK_DELAY: delay }), /TIMELOCK_DELAY/);
+  }
+  for (const name of ['ADMIN', 'GUARDIAN']) {
+    for (const value of [undefined, '', '0x' + '00'.repeat(20), 'not-an-address']) {
+      refused(await f.deploy({ [name]: value }), new RegExp(name + ' must be set explicitly'));
+    }
+  }
+});
