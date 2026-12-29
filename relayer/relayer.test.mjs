@@ -58,6 +58,7 @@ globalThis.fetch = async (_url, init) => {
   if (method === 'bbc_chainInfo') {
     result = chainInfoOverride ?? {
       chain_id: 3149922305,
+      genesis_id: '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd',
       best_height: 400,
       finality: { reorg_guard_enforced: true, recommended_confirmations: 120 },
     };
@@ -117,6 +118,7 @@ test('fails closed on BBC chain_id mismatch and HTTP error (M-5)', async () => {
   reset();
   chainInfoOverride = {
     chain_id: 0xbbc00003,
+    genesis_id: '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd',
     best_height: 400,
     finality: { reorg_guard_enforced: true, recommended_confirmations: 120 },
   };
@@ -184,6 +186,7 @@ test('does not scan when the reorg guard is off', async () => {
   reset();
   chainInfoOverride = {
     chain_id: 3149922305,
+      genesis_id: '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd',
     best_height: 400,
     finality: { reorg_guard_enforced: false, recommended_confirmations: 120 },
   };
@@ -365,4 +368,196 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     dryRun: false,
   });
   assert.equal(done.status, 'already_claimed');
+});
+
+// ---- BBC-side review fixes (coding wizard) ----
+const GENESIS = '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd';
+const { submit } = await import('./relayer.mjs');
+
+test('H-2: fails closed when genesis_id is missing or differs from the pinned BBC_GENESIS_ID', async () => {
+  reset();
+  chainInfoOverride = { chain_id: 3149922305, best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
+  await assert.rejects(poll(), /genesis_id mismatch/);
+  chainInfoOverride = { chain_id: 3149922305, genesis_id: '00'.repeat(32), best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
+  await assert.rejects(poll(), /genesis_id mismatch/);
+  chainInfoOverride = { genesis_id: GENESIS, best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
+  await assert.rejects(poll(), /chain_id/);
+  assert.equal(state.next, 100);
+});
+
+test('M-2: a node recommending fewer confirmations still gets the 120 floor', async () => {
+  reset();
+  chainInfoOverride = { chain_id: 3149922305, genesis_id: GENESIS, best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 0 } };
+  pages = [{ items: [log(20)], next_cursor: null }];
+  await poll();
+  const q = calls.find((c) => c.method === 'bbc_getLogs');
+  assert.equal(q.params.to_height, 280); // 400 - 120
+});
+
+test('M-2: non-integer best_height or recommended_confirmations fails closed', async () => {
+  reset();
+  chainInfoOverride = { chain_id: 3149922305, genesis_id: GENESIS, best_height: '400', finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
+  await assert.rejects(poll(), /best_height/);
+  chainInfoOverride = { chain_id: 3149922305, genesis_id: GENESIS, best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 'x' } };
+  await assert.rejects(poll(), /recommended_confirmations/);
+  assert.equal(state.next, 100);
+});
+
+function burnLog(nonce, bbcTo, amount) {
+  return {
+    transactionHash: '0x' + 'aa'.repeat(32),
+    logIndex: 0,
+    blockNumber: 150n,
+    args: { burnNonce: BigInt(nonce), burnId: computeBurnId(BigInt(nonce)), from: '0x' + '22'.repeat(20), bbcTo, amount },
+  };
+}
+function fakeEvmWith(logs) {
+  return {
+    getChainId: async () => 84532,
+    getBlock: async () => ({ number: 200n }),
+    getContractEvents: async () => logs,
+  };
+}
+
+test('H-3/L-6: burns to the vault, to zero, or with an out-of-range amount are held for manual handling', async () => {
+  reset();
+  state.evmNext = 100;
+  await pollBurns(fakeEvmWith([
+    burnLog(0, VAULT_HEX, 10n ** 18n),
+    burnLog(1, '0x' + '00'.repeat(32), 10n ** 18n),
+    burnLog(2, '0x' + 'cc'.repeat(32), 0n),
+    burnLog(3, '0x' + 'cc'.repeat(32), 101n * 10n ** 18n),
+    burnLog(4, '0x' + 'cc'.repeat(32), 100n * 10n ** 18n),
+  ]));
+  const byNonce = Object.fromEntries(Object.values(state.releases).map((r) => [r.burnNonce, r]));
+  for (const n of ['0', '1', '2', '3']) {
+    assert.equal(byNonce[n].state, 'manual_review', 'nonce ' + n);
+    assert.equal(byNonce[n].payload, null);
+  }
+  assert.match(byNonce['0'].manualReason, /vault/);
+  assert.equal(byNonce['4'].state, 'pending');
+  assert.ok(byNonce['4'].payload);
+});
+
+// Chain stub for submit(): tx lookups keyed by txid.
+let txTable = {};
+let receiptTable = {};
+let releasedBurns = new Set();
+let bestHeight = 2000;
+const fetchBefore = globalThis.fetch;
+function installChainStub() {
+  globalThis.fetch = async (_url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    calls.push({ method, params });
+    let result;
+    if (method === 'bbc_chainInfo') {
+      result = { chain_id: 3149922305, genesis_id: GENESIS, best_height: bestHeight, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
+    } else if (method === 'bbc_getTransaction') {
+      const tx = txTable[params.txid];
+      if (!tx) return { ok: true, status: 200, json: async () => ({ error: { message: 'not found' } }) };
+      result = tx;
+    } else if (method === 'bbc_getReceipt') {
+      result = receiptTable[params.txid] ?? { status: 'failed' };
+    } else if (method === 'bbc_getLogs') {
+      const items = [...releasedBurns].map((b) => ({ height: 500, data: b.replace(/^0x/, '') + '00'.repeat(48) }));
+      result = { items, next_cursor: null };
+    } else throw new Error('unexpected ' + method);
+    return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result }) };
+  };
+}
+
+function oneRelease() {
+  reset();
+  const burnId = computeBurnId(7n);
+  state.releases[burnId.toLowerCase()] = {
+    burnNonce: '7', burnId, bbcTo: '0x' + 'cc'.repeat(32), amount: String(10n ** 18n),
+    payload: burnId.slice(2) + 'cc'.repeat(32) + '00'.repeat(16), state: 'pending', releaseTxids: [], receiptStatus: null, submitted: false, attempts: 0,
+  };
+  return state.releases[burnId.toLowerCase()];
+}
+const counterFile = '/tmp/bbc-relayer-fake-count-' + process.pid;
+function fakeSigner(mode, resetCounter = true) {
+  process.env.RELEASE_CMD = shim;
+  process.env.FAKE_MODE = mode;
+  process.env.FAKE_COUNTER = counterFile;
+  if (resetCounter) fsSync.writeFileSync(counterFile, '0');
+}
+import fsSync from 'node:fs';
+const signerCalls = () => Number(fsSync.readFileSync(counterFile, 'utf8'));
+// RELEASE_CMD gets the payload as argv; wrap node with the script via a shell-free shim.
+import { writeFileSync, chmodSync } from 'node:fs';
+const shim = '/tmp/bbc-relayer-fake-signer-' + process.pid + '.sh';
+writeFileSync(shim, '#!/bin/sh\nexec ' + process.execPath + ' /tmp/cw-fake/signer.mjs "$@"\n');
+chmodSync(shim, 0o755);
+
+test('H-1: dry run (exit 10) never marks a release done', async () => {
+  installChainStub();
+  const r = oneRelease();
+  fakeSigner('dry');
+  process.env.RELEASE_CMD = shim;
+  await submit();
+  assert.equal(r.state, 'failed_retryable');
+  assert.equal(r.submitted, false);
+});
+
+test('H-1: exit 0 is only done after the receipt is verified confirmed', async () => {
+  installChainStub();
+  const r = oneRelease();
+  fakeSigner('oldzero');
+  process.env.RELEASE_CMD = shim;
+  txTable = {}; receiptTable = {}; releasedBurns = new Set();
+  await submit();
+  // txid printed but unknown to the node and not expired -> stays sent, not done
+  assert.equal(r.state, 'sent');
+  assert.equal(r.submitted, false);
+  assert.equal(r.releaseTxids.length, 1);
+  const before = signerCalls();
+  await submit();
+  assert.equal(signerCalls(), before, 'must not re-send while the tx can still be included');
+  assert.equal(r.state, 'sent');
+  // included but shallow: still sent
+  txTable[r.releaseTxids[0]] = { height: 1990, confirmations: 11 };
+  await submit();
+  assert.equal(r.state, 'sent');
+  // confirmed success
+  txTable[r.releaseTxids[0]] = { height: 1800, confirmations: 200 };
+  receiptTable[r.releaseTxids[0]] = { status: 'success' };
+  await submit();
+  assert.equal(r.state, 'confirmed');
+  assert.equal(r.submitted, true);
+  assert.equal(r.receiptStatus, 'success');
+});
+
+test('H-1: included-but-failed release is retryable unless the burn is confirmed released', async () => {
+  installChainStub();
+  const r = oneRelease();
+  fakeSigner('pending');
+  process.env.RELEASE_CMD = shim;
+  txTable = {}; receiptTable = {}; releasedBurns = new Set();
+  await submit();
+  assert.equal(r.state, 'sent');
+  txTable[r.releaseTxids[0]] = { height: 1800, confirmations: 200 };
+  receiptTable[r.releaseTxids[0]] = { status: 'failed' };
+  fakeSigner('confirmed', false);
+  await submit();
+  // failed receipt -> retryable -> re-sent in the same pass; fake confirmed signer exits 0,
+  // and the new txid is not yet known to the node, so it stays sent.
+  assert.equal(r.releaseTxids.length, 2);
+  assert.equal(r.state, 'sent');
+  // second tx fails too, but the burn shows a confirmed VaultReleased -> final
+  txTable[r.releaseTxids[1]] = { height: 1800, confirmations: 200 };
+  receiptTable[r.releaseTxids[1]] = { status: 'failed' };
+  releasedBurns = new Set([r.burnId.toLowerCase()]);
+  await submit();
+  assert.equal(r.state, 'final_already_released');
+  assert.equal(r.submitted, true);
+});
+
+test('H-1: signer reporting already_released is final', async () => {
+  installChainStub();
+  const r = oneRelease();
+  fakeSigner('already');
+  process.env.RELEASE_CMD = shim;
+  await submit();
+  assert.equal(r.state, 'final_already_released');
 });

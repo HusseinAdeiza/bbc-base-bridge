@@ -34,6 +34,7 @@ if (!env.OPERATOR_KEY && !(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_P
   throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (prod) or OPERATOR_KEY (test)');
 }
 
+function strip0xSafe(s) { return String(s ?? '').trim().replace(/^0x/i, '').toLowerCase(); }
 const LOCKED_TOPIC = Buffer.from('VaultLocked').toString('hex').padEnd(64, '0');
 const BBC_CHAIN_ID = Number(env.BBC_CHAIN_ID || 3149922305);
 const BBC_MIN_CONFIRMATIONS = Math.max(120, Number(env.BBC_MIN_CONFIRMATIONS || 120));
@@ -41,6 +42,31 @@ const EVM_CHAIN_ID = Number(env.EVM_CHAIN_ID);
 const TOKEN_ADDR = getAddress(env.TOKEN);
 const EVM_RESCAN_BLOCKS = Math.max(0, Number(env.EVM_RESCAN_BLOCKS || 5));
 const RPC_TIMEOUT_MS = Number(env.RPC_TIMEOUT_MS || 15_000);
+const RPC_MAX_RESPONSE_BYTES = Number(env.RPC_MAX_RESPONSE_BYTES || 4 * 1024 * 1024);
+
+// H-2: pin the BBC chain id and genesis id. Defaults are BBC mainnet; any other chain id
+// must name its genesis explicitly so a relayer can never silently follow another network.
+const MAINNET_CHAIN_ID = 3149922305;
+const MAINNET_GENESIS_ID = '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd';
+if (!Number.isSafeInteger(BBC_CHAIN_ID) || BBC_CHAIN_ID <= 0) throw new Error('bad BBC_CHAIN_ID');
+const BBC_GENESIS_ID = strip0xSafe(env.BBC_GENESIS_ID || (BBC_CHAIN_ID === MAINNET_CHAIN_ID ? MAINNET_GENESIS_ID : ''));
+if (!/^[0-9a-f]{64}$/.test(BBC_GENESIS_ID)) {
+  throw new Error('BBC_GENESIS_ID must be 64 hex chars (required when BBC_CHAIN_ID is not mainnet)');
+}
+
+// M-2: reorg-guard policy. `require` (default): do not sign while the node reports the guard
+// off. `allow-with-min-confs`: sign anyway, still only after >= 120 confirmations.
+const REORG_GUARD_POLICY = env.REORG_GUARD_POLICY || (env.ALLOW_WITHOUT_REORG_GUARD === '1' ? 'allow-with-min-confs' : 'require');
+if (!['require', 'allow-with-min-confs'].includes(REORG_GUARD_POLICY)) {
+  throw new Error('REORG_GUARD_POLICY must be require or allow-with-min-confs');
+}
+if (!Number.isFinite(BBC_MIN_CONFIRMATIONS)) throw new Error('bad BBC_MIN_CONFIRMATIONS');
+
+// Release states (H-1). Only `confirmed` and `final_already_released` are done.
+export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
+const DONE_STATES = new Set(['confirmed', 'final_already_released']);
+const ONE_BBC = 10n ** 18n;
+const MAX_RELEASE = 100n * ONE_BBC; // vault MAX_RELEASE / token MAX_BURN
 
 // M-4: Decode VAULT bech32m at startup and verify it matches VAULT_HEX.
 const vaultAddr = env.VAULT.trim().toLowerCase();
@@ -49,6 +75,10 @@ const VAULT_HEX = env.VAULT_HEX.toLowerCase();
 const decodedVault = decodeBbcAddress(vaultAddr);
 if (decodedVault.hex !== VAULT_HEX) {
   throw new Error('VAULT bech32m payload does not match VAULT_HEX');
+}
+const EXPECTED_HRP = BBC_CHAIN_ID === MAINNET_CHAIN_ID ? 'bbc' : BBC_CHAIN_ID === 3149922307 ? 'rbbc' : null;
+if (EXPECTED_HRP && decodedVault.hrp !== EXPECTED_HRP) {
+  throw new Error(`VAULT prefix ${decodedVault.hrp} does not match BBC_CHAIN_ID ${BBC_CHAIN_ID}`);
 }
 
 // M-3: Prefer encrypted V3 keystore with 0600 permission check; fallback to OPERATOR_KEY for tests.
@@ -108,6 +138,29 @@ const evm = createPublicClient({ transport: evmTransport });
 const evmWallet = createWalletClient({ account, transport: evmTransport });
 const run = promisify(execFile);
 
+async function readCapped(res, max) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    // Test doubles may only implement json().
+    const text = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
+    if (Buffer.byteLength(text) > max) throw new Error('BBC RPC response too large');
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new Error('BBC RPC response too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 // M-5: Enforce HTTP status check and AbortSignal.timeout on every BBC RPC call.
 async function rpc(method, params = {}) {
   const res = await fetch(env.BBC_RPC, {
@@ -117,7 +170,8 @@ async function rpc(method, params = {}) {
     signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
   });
   if (res.ok === false) throw new Error('BBC RPC HTTP ' + res.status);
-  const body = await res.json();
+  const text = await readCapped(res, RPC_MAX_RESPONSE_BYTES);
+  const body = JSON.parse(text);
   if (body.error) throw new Error(body.error.message);
   return body.result;
 }
@@ -192,21 +246,34 @@ async function sign(log) {
   state.claims[claimId] = { ...claim, signer: account.address, signature };
 }
 
-async function poll() {
-  const info = await rpc('bbc_chainInfo');
-  if (info.chain_id !== undefined && Number(info.chain_id) !== BBC_CHAIN_ID) {
+// H-2: refuse to work with a node on another BBC chain or genesis.
+export function assertPinnedChain(info) {
+  if (!info || !Number.isSafeInteger(Number(info.chain_id)) || info.chain_id === undefined || info.chain_id === null) {
+    throw new Error('bbc_chainInfo: missing chain_id');
+  }
+  if (Number(info.chain_id) !== BBC_CHAIN_ID) {
     throw new Error('BBC_RPC chain_id mismatch: got ' + info.chain_id + ', expected ' + BBC_CHAIN_ID);
   }
-  if (env.BBC_GENESIS_ID && strip0x(info.genesis_id) !== strip0x(env.BBC_GENESIS_ID)) {
-    throw new Error('BBC_RPC genesis_id mismatch');
+  if (typeof info.genesis_id !== 'string' || strip0x(info.genesis_id) !== BBC_GENESIS_ID) {
+    throw new Error('BBC_RPC genesis_id mismatch (or missing): expected pinned BBC_GENESIS_ID');
   }
-  if (!info.finality?.reorg_guard_enforced && env.ALLOW_WITHOUT_REORG_GUARD !== '1') {
-    return console.warn('reorg guard off, waiting');
+}
+
+async function poll() {
+  const info = await rpc('bbc_chainInfo');
+  assertPinnedChain(info);
+  if (!info.finality?.reorg_guard_enforced && REORG_GUARD_POLICY === 'require') {
+    return console.warn('reorg guard off, waiting (REORG_GUARD_POLICY=require)');
   }
-  const requiredConfs = Math.max(
-    BBC_MIN_CONFIRMATIONS,
-    Number(info.finality?.recommended_confirmations ?? BBC_MIN_CONFIRMATIONS),
-  );
+  if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) {
+    throw new Error('bbc_chainInfo: best_height is not a non-negative integer');
+  }
+  const rec = info.finality?.recommended_confirmations;
+  if (rec !== undefined && (!Number.isSafeInteger(rec) || rec < 0)) {
+    throw new Error('bbc_chainInfo: recommended_confirmations is not a non-negative integer');
+  }
+  // M-2: never fewer than 120 confirmations, whatever the node recommends.
+  const requiredConfs = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
   const safe = info.best_height - requiredConfs;
   while (state.next <= safe) {
     const to = Math.min(state.next + 999, safe);
@@ -280,6 +347,37 @@ async function pollBurns(client = evm) {
     const key = expectedId.toLowerCase();
     if (state.releases[key]) continue;
 
+    // H-3 (BBC side) and L-6: never build a release the vault would refuse or that would
+    // strand funds. Such burns are recorded for manual handling and never submitted.
+    const bbcTo = String(args.bbcTo ?? '').toLowerCase();
+    let manualReason = null;
+    if (!/^0x[0-9a-f]{64}$/.test(bbcTo)) manualReason = 'bbcTo is not 32-byte hex';
+    else if (bbcTo === VAULT_HEX) manualReason = 'bbcTo is the vault itself (vault.release refuses it)';
+    else if (/^0x0{64}$/.test(bbcTo)) manualReason = 'bbcTo is the zero address';
+    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_RELEASE) {
+      manualReason = 'amount out of range (0, 100 BBC]';
+    }
+    if (manualReason) {
+      console.error('release', String(args.burnNonce), 'needs manual handling:', manualReason);
+      state.releases[key] = {
+        burnNonce: String(args.burnNonce),
+        burnId: expectedId,
+        txHash: log.transactionHash ?? null,
+        logIndex: log.logIndex ?? null,
+        blockNumber: log.blockNumber != null ? Number(log.blockNumber) : null,
+        bbcTo: args.bbcTo ?? null,
+        amount: String(args.amount),
+        payload: null,
+        state: 'manual_review',
+        manualReason,
+        releaseTxids: [],
+        receiptStatus: null,
+        submitted: false,
+        attempts: 0,
+      };
+      continue;
+    }
+
     const le16 = Buffer.from(args.amount.toString(16).padStart(32, '0'), 'hex').reverse().toString('hex');
     state.releases[key] = {
       burnNonce: String(args.burnNonce),
@@ -290,6 +388,9 @@ async function pollBurns(client = evm) {
       bbcTo: args.bbcTo,
       amount: String(args.amount),
       payload: expectedId + args.bbcTo.slice(2) + le16,
+      state: 'pending',
+      releaseTxids: [],
+      receiptStatus: null,
       submitted: false,
       attempts: 0,
     };
@@ -298,20 +399,172 @@ async function pollBurns(client = evm) {
   save();
 }
 
+// Normalise records written by older relayer versions (submitted: true/false).
+function releaseState(r) {
+  if (r.state) return r.state;
+  // Old submitted: true only meant the signer exited 0, which included dry runs and
+  // unconfirmed broadcasts. Treat it as sent with no txid so it is re-verified.
+  return r.submitted ? 'sent' : 'pending';
+}
+
+function parseSignerOutput(out) {
+  const s = String(out ?? '');
+  const txid = /^txid ([0-9a-fA-F]{64})\s*$/m.exec(s)?.[1]?.toLowerCase() ?? null;
+  const vu = /^valid_until (\d+)\s*$/m.exec(s)?.[1];
+  const status = /^release_status (\w+)\s*$/m.exec(s)?.[1] ?? null;
+  return { txid, validUntil: vu ? Number(vu) : null, status };
+}
+
+const RELEASED_TOPIC = Buffer.from('VaultReleased').toString('hex').padEnd(64, '0');
+
+// True only if a VaultReleased log for this burn id is at least minConfs deep.
+async function burnReleasedConfirmed(burnId, minConfs = 120) {
+  const info = await rpc('bbc_chainInfo');
+  assertPinnedChain(info);
+  if (!Number.isSafeInteger(info.best_height)) throw new Error('bbc_chainInfo: bad best_height');
+  const tip = info.best_height - Math.max(120, minConfs) + 1;
+  if (tip < 0) return false;
+  const want = strip0x(burnId);
+  for (let hi = tip; hi >= 0; hi -= 1000) {
+    const lo = Math.max(0, hi - 999);
+    let cursor;
+    do {
+      const page = await rpc('bbc_getLogs', {
+        from_height: lo,
+        to_height: hi,
+        contract: vaultAddr,
+        topic: RELEASED_TOPIC,
+        ...(cursor && { cursor }),
+      });
+      if (!page || !Array.isArray(page.items)) throw new Error('bbc_getLogs: malformed page');
+      const missing = page.unavailable_blocks ?? page.unavailable_heights;
+      if (missing !== undefined && (!Array.isArray(missing) || missing.length)) {
+        throw new Error('node is missing logs (unavailable_blocks)');
+      }
+      for (const log of page.items) {
+        if (strip0x(log.data).startsWith(want) && Number(log.height) <= tip) return true;
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    if (lo === 0) break;
+  }
+  return false;
+}
+
+// Check a sent release by its tracked txids. Returns the new state.
+async function checkSentRelease(r) {
+  const txids = r.releaseTxids || [];
+  if (!txids.length) {
+    // Legacy record or signer died before printing a txid: ask the chain whether the burn
+    // was released; otherwise retry (the vault refuses a second release of the same burn).
+    return (await burnReleasedConfirmed(r.burnId)) ? 'final_already_released' : 'failed_retryable';
+  }
+  let anyPending = false;
+  let lastStatus = null;
+  for (const txid of txids) {
+    let tx;
+    try {
+      tx = await rpc('bbc_getTransaction', { txid });
+    } catch {
+      tx = null; // unknown to the node (pending, dropped or RPC error)
+    }
+    if (!tx || tx.height === null || tx.height === undefined) {
+      const info = await rpc('bbc_chainInfo');
+      if (r.validUntil != null && Number.isSafeInteger(info.best_height) && info.best_height > r.validUntil) {
+        lastStatus = 'dropped';
+        continue;
+      }
+      anyPending = true;
+      continue;
+    }
+    if (!Number.isSafeInteger(tx.confirmations) || tx.confirmations < Math.max(120, BBC_MIN_CONFIRMATIONS)) {
+      anyPending = true;
+      continue;
+    }
+    const rcpt = await rpc('bbc_getReceipt', { txid });
+    lastStatus = rcpt?.status ?? 'unknown';
+    r.receiptStatus = lastStatus;
+    r.includedHeight = tx.height;
+    if (lastStatus === 'success') return 'confirmed';
+  }
+  if (anyPending) return 'sent';
+  if (await burnReleasedConfirmed(r.burnId)) return 'final_already_released';
+  r.receiptStatus = lastStatus ?? r.receiptStatus ?? null;
+  return 'failed_retryable';
+}
+
+function setReleaseState(r, st) {
+  r.state = st;
+  r.submitted = DONE_STATES.has(st); // legacy field: true only when done
+}
+
+// H-1: a release is done only when the signer reports a confirmed success receipt or a
+// confirmed VaultReleased for the burn. Pending txids are tracked and never re-sent while
+// they can still be included.
 async function submit() {
   if (!env.RELEASE_CMD) return;
-  for (const r of Object.values(state.releases).filter((x) => !x.submitted)) {
-    r.attempts = (r.attempts || 0) + 1;
-    try {
-      await run(env.RELEASE_CMD, [r.payload], { timeout: 120_000 });
-      r.submitted = true;
-      r.lastError = null;
+  for (const r of Object.values(state.releases)) {
+    let st = releaseState(r);
+    if (DONE_STATES.has(st) || st === 'manual_review') continue;
+    if (!r.payload) continue;
+    r.releaseTxids = r.releaseTxids || [];
+
+    if (st === 'sent') {
+      try {
+        st = await checkSentRelease(r);
+      } catch (e) {
+        r.lastError = e.message;
+        save();
+        continue;
+      }
+      setReleaseState(r, st);
       save();
-    } catch (e) {
-      r.lastError = e.message;
-      save();
-      console.error('release', r.burnNonce, e.message);
+      if (st === 'sent' || DONE_STATES.has(st)) continue;
     }
+
+    r.attempts = (r.attempts || 0) + 1;
+    let out = '';
+    let code = 0;
+    try {
+      const res = await run(env.RELEASE_CMD, [r.payload], { timeout: 900_000 });
+      out = res.stdout;
+    } catch (e) {
+      out = e.stdout ?? '';
+      code = typeof e.code === 'number' ? e.code : -1;
+      r.lastError = e.message;
+    }
+    const parsed = parseSignerOutput(out);
+    if (parsed.txid && !r.releaseTxids.includes(parsed.txid)) r.releaseTxids.push(parsed.txid);
+    if (parsed.validUntil != null) r.validUntil = parsed.validUntil;
+
+    if (code === 0) {
+      if (parsed.status === 'already_released') {
+        setReleaseState(r, 'final_already_released');
+      } else if (parsed.txid) {
+        // Exit 0 is only trusted after we verify the receipt ourselves.
+        setReleaseState(r, 'sent');
+        const v = await checkSentRelease(r).catch(() => 'sent');
+        setReleaseState(r, v);
+      } else {
+        const done = await burnReleasedConfirmed(r.burnId).catch(() => false);
+        setReleaseState(r, done ? 'final_already_released' : 'failed_retryable');
+      }
+      if (DONE_STATES.has(r.state)) r.lastError = null;
+    } else if (code === 5) {
+      // Pending: broadcast but not yet confirmed, or AlreadyExists without a confirmed release.
+      setReleaseState(r, parsed.txid ? 'sent' : 'pending');
+      if (r.state === 'pending' && (await burnReleasedConfirmed(r.burnId).catch(() => false))) {
+        setReleaseState(r, 'final_already_released');
+      }
+    } else if (parsed.txid && code === -1) {
+      setReleaseState(r, 'sent'); // killed or timed out after signing: track the txid
+    } else {
+      // 10 dry run, 6 included-but-failed, 3 simulation refused, other errors.
+      const done = code === 6 && (await burnReleasedConfirmed(r.burnId).catch(() => false));
+      setReleaseState(r, done ? 'final_already_released' : 'failed_retryable');
+    }
+    save();
+    if (!DONE_STATES.has(r.state)) console.error('release', r.burnNonce, r.state, r.lastError ?? '');
   }
 }
 
@@ -365,7 +618,7 @@ async function submitClaims(client = evm, wallet = evmWallet) {
   }
 }
 
-export { poll, pollBurns, submit, submitClaims, sign, state };
+export { poll, pollBurns, submit, submitClaims, sign, state, burnReleasedConfirmed };
 
 const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
 if (isMain) {
@@ -401,7 +654,26 @@ if (isMain) {
         scannedBbc: state.next,
         scannedEvm: state.evmNext,
         totalReleases: allReleases.length,
-        recentReleases: allReleases.slice(-50),
+        recentReleases: allReleases.slice(-50).map((r) => ({
+          ...r,
+          state: releaseState(r),
+          releaseTxids: r.releaseTxids ?? [],
+          receiptStatus: r.receiptStatus ?? null,
+        })),
+        releaseStateCounts: allReleases.reduce((acc, r) => {
+          const st = releaseState(r);
+          acc[st] = (acc[st] ?? 0) + 1;
+          return acc;
+        }, {}),
+        // Lock txids (BBC) behind each signed claim, keyed by (bbcTxId, bbcEventIndex).
+        totalClaims: Object.keys(state.claims).length,
+        recentLocks: Object.values(state.claims).slice(-50).map((c) => ({
+          claimId: c.claimId,
+          lockTxid: c.bbcTxId,
+          bbcEventIndex: c.bbcEventIndex,
+          lockNonce: c.lockNonce,
+          height: c.height ?? null,
+        })),
       }));
     }
     if (urlPath.startsWith('/claims/')) {
