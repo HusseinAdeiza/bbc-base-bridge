@@ -490,6 +490,13 @@ fn main() {
     let vault_str = env_req("VAULT").trim().to_ascii_lowercase();
     let vault = Address::decode(&vault_str, network)
         .unwrap_or_else(|_| fail(2, "VAULT is not a valid address for BBC_NETWORK"));
+    // H-3: the vault refuses a release to itself, so never sign one.
+    if call.entry == "release" && call.args.get(32..64) == Some(&vault.0[..]) {
+        fail(
+            2,
+            "release recipient is the vault itself; needs manual handling",
+        );
+    }
     let url = env_or("BBC_RPC", "http://127.0.0.1:8645/rpc");
     let gas_limit: u64 = env_or("GAS_LIMIT", "3000000")
         .parse()
