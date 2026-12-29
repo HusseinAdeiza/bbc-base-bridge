@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { assertE2eConditions, checkRegtestDeployment } from './common.mjs';
+import { assertE2eConditions, checkRegtestDeployment, readE2eKeystore } from './common.mjs';
 
 assertE2eConditions();
 
@@ -49,9 +49,17 @@ await checkRegtestDeployment({ deploy, provider, token });
 console.log(JSON.stringify({ token: deploy.token, bbcTo, amount: amount.toString(), burnNonce: (await token.burnNonce()).toString() }, null, 2));
 if (!broadcast) { console.log('dry run; pass --broadcast to burn'); process.exit(0); }
 
-const ks = process.env.HOLDER_KEYSTORE || process.env.DEPLOYER_KEYSTORE || '/home/<USER>/.bbc-bridge-sepolia/deployer.json';
-const pw = fs.readFileSync(process.env.HOLDER_PASSWORD_FILE || process.env.DEPLOYER_PASSWORD_FILE || '/home/<USER>/.bbc-bridge-sepolia/deployer.pass', 'utf8');
-const wallet = (await Wallet.fromEncryptedJson(fs.readFileSync(ks, 'utf8'), pw)).connect(provider);
+let ks, passwordFile;
+if (process.env.HOLDER_KEYSTORE || process.env.HOLDER_PASSWORD_FILE) {
+  ks = process.env.HOLDER_KEYSTORE;
+  passwordFile = process.env.HOLDER_PASSWORD_FILE;
+  if (!ks || !passwordFile) throw new Error('HOLDER_KEYSTORE and HOLDER_PASSWORD_FILE must be set together');
+} else {
+  ks = process.env.DEPLOYER_KEYSTORE || '/home/<USER>/.bbc-bridge-sepolia/deployer.json';
+  passwordFile = process.env.DEPLOYER_PASSWORD_FILE || '/home/<USER>/.bbc-bridge-sepolia/deployer.pass';
+}
+const { json: keystoreJson, password: pw } = readE2eKeystore(ks, passwordFile);
+const wallet = (await Wallet.fromEncryptedJson(keystoreJson, pw)).connect(provider);
 const before = await token.balanceOf(wallet.address);
 const tx = await token.connect(wallet).burnToBBC(bbcTo, amount);
 const rc = await tx.wait();

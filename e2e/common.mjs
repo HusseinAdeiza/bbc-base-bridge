@@ -46,6 +46,31 @@ export async function checkRegtestDeployment({ deploy, provider, token, env = pr
   if (normalizeHex32(info.genesis_id, 'BBC node genesis') !== genesis) throw new Error('genesis does not match the BBC regtest node');
 }
 
+export function readE2eSecret(file) {
+  // Open without following a symlink and check the same descriptor that is read.
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || (st.mode & 0o7777) !== 0o600) {
+      throw new Error('refusing ' + file + ': must be a regular file with mode 0600');
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function readE2eKeystore(ks, passwordFile) {
+  const json = readE2eSecret(ks);
+  const password = readE2eSecret(passwordFile).replace(/\r?\n$/, '');
+  let parsed;
+  try { parsed = JSON.parse(json); } catch { throw new Error('keystore must be an encrypted keystore'); }
+  if (!parsed || typeof parsed !== 'object' || !(parsed.crypto || parsed.Crypto) || typeof (parsed.crypto || parsed.Crypto) !== 'object') {
+    throw new Error('keystore must be an encrypted keystore');
+  }
+  return { json, password };
+}
+
 const self = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === self) {
   try {

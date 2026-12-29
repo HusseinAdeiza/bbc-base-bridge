@@ -246,3 +246,43 @@ test('BR2-2: burn checks deployment, token, genesis and amount; runbook uses onl
   assert.doesNotMatch(runbook, /forge\s+script/);
   assert.match(runbook, /e2e\/deploy-sepolia\.sh --broadcast/);
 });
+
+test('BR2-3: e2e scripts require 0600 keystore and password files', async (t) => {
+  const f = await fixture(t);
+  const { readE2eKeystore } = await import('../e2e/common.mjs');
+  const encrypted = f.wallet.encryptSync('throwaway-test-password', { scrypt: { N: 1024 } });
+  fs.writeFileSync(f.ks, encrypted);
+
+  const ok = await f.deploy();
+  assert.equal(ok.status, 0, ok.out);
+
+  for (const file of [f.ks, f.pw]) {
+    for (const mode of [0o644, 0o640, 0o660, 0o700, 0o400]) {
+      fs.chmodSync(file, mode);
+      refused(await f.deploy(), /0600/);
+      assert.throws(() => readE2eKeystore(f.ks, f.pw), /0600/);
+      const b = await f.burn({}, '1000', ['--broadcast']);
+      assert.notEqual(b.status, 0);
+      assert.match(b.out, /0600/);
+    }
+    fs.chmodSync(file, 0o600);
+  }
+
+  const link = path.join(f.dir, 'link.pass');
+  fs.symlinkSync(f.pw, link);
+  refused(await f.deploy({ DEPLOYER_PASSWORD_FILE: link }), /0600/);
+  assert.throws(() => readE2eKeystore(f.ks, link));
+
+  fs.writeFileSync(f.pw, 'throwaway-test-password\r\n');
+  const loaded = readE2eKeystore(f.ks, f.pw);
+  assert.equal(loaded.password, 'throwaway-test-password');
+  assert.equal(Wallet.fromEncryptedJsonSync(loaded.json, loaded.password).address, f.wallet.address);
+
+  const unpaired = await f.burn({ HOLDER_KEYSTORE: f.ks }, '1000', ['--broadcast']);
+  assert.match(unpaired.out, /must be set together/);
+
+  fs.writeFileSync(f.ks, JSON.stringify({ notEncrypted: true }));
+  refused(await f.deploy(), /encrypted keystore/);
+  assert.throws(() => readE2eKeystore(f.ks, f.pw), /encrypted keystore/);
+  assert.equal(f.sent, 0);
+});

@@ -128,6 +128,25 @@ export BBC_VAULT_HEX BBC_CHAIN_ID BBC_GENESIS_ID OP1 OP2 OP3
 export THRESHOLD=2
 export DEPLOY_TIMELOCK=true
 export TIMELOCK_DELAY="${TIMELOCK_DELAY:-60}"
+# BR2-3: require private regular files before unlocking the deployer.
+python3 - "$DEPLOYER_KEYSTORE" "$DEPLOYER_PASSWORD_FILE" <<'EOF' || exit 2
+import json, os, stat, sys
+for i, p in enumerate(sys.argv[1:]):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        sys.exit("cannot read key file metadata: " + p)
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        sys.exit("refusing " + p + ": must be a regular file with mode 0600")
+    if i == 0:
+        try:
+            with open(p) as f:
+                d = json.load(f)
+            if not isinstance(d, dict) or not isinstance(d.get("crypto", d.get("Crypto")), dict):
+                raise ValueError()
+        except (OSError, ValueError):
+            sys.exit("deployer keystore must be an encrypted keystore")
+EOF
 DEPLOYER="$(cast wallet address --keystore "$DEPLOYER_KEYSTORE" --password-file "$DEPLOYER_PASSWORD_FILE")"
 export ADMIN="${ADMIN:-$DEPLOYER}"
 export GUARDIAN="${GUARDIAN:-$DEPLOYER}"
