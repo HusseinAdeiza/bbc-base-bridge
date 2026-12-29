@@ -42,16 +42,23 @@ contract DeployWrappedBBC is Script {
         uint256 threshold = vm.envOr("THRESHOLD", uint256(2));
         address admin = vm.envAddress("ADMIN");
         address guardian = vm.envAddress("GUARDIAN");
+        require(admin != address(0), "ADMIN must not be zero");
+        require(guardian != address(0), "GUARDIAN must not be zero");
         // Sepolia/mainnet condition: deploy behind a TimelockController unless explicitly waived.
         bool deployTimelock = vm.envOr("DEPLOY_TIMELOCK", true);
         require(deployTimelock || vm.envOr("ALLOW_NO_TIMELOCK", false), "DEPLOY_TIMELOCK=false requires ALLOW_NO_TIMELOCK=1");
+
+        uint256 minDelay;
+        if (deployTimelock) {
+            uint256 defaultDelay = block.chainid == BASE_MAINNET ? 2 days : 60;
+            minDelay = vm.envOr("TIMELOCK_DELAY", defaultDelay);
+            require(minDelay > 0, "TIMELOCK_DELAY must be greater than 0");
+        }
 
         vm.startBroadcast();
 
         address effectiveAdmin = admin;
         if (deployTimelock) {
-            uint256 defaultDelay = block.chainid == BASE_MAINNET ? 2 days : 60;
-            uint256 minDelay = vm.envOr("TIMELOCK_DELAY", defaultDelay);
             address[] memory proposers = new address[](1);
             proposers[0] = admin;
             address[] memory executors = new address[](1);

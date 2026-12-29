@@ -1522,15 +1522,15 @@ mod tests {
             let mut c = shared.lock().unwrap();
             let n = match m {
                 "bbc_chainInfo" => {
-                    c.info_calls += 1;
+                    c.info_calls = c.info_calls.saturating_add(1);
                     c.info_calls
                 }
                 "bbc_call" => {
-                    c.view_calls += 1;
+                    c.view_calls = c.view_calls.saturating_add(1);
                     c.view_calls
                 }
                 "bbc_getLogs" => {
-                    c.log_calls += 1;
+                    c.log_calls = c.log_calls.saturating_add(1);
                     c.log_calls
                 }
                 _ => 0,
@@ -1560,7 +1560,10 @@ mod tests {
         })
     }
 
-    fn dyn_chain(released: bool, log_at: Option<u64>) -> std::sync::Arc<std::sync::Mutex<DynChain>> {
+    fn dyn_chain(
+        released: bool,
+        log_at: Option<u64>,
+    ) -> std::sync::Arc<std::sync::Mutex<DynChain>> {
         std::sync::Arc::new(std::sync::Mutex::new(DynChain {
             best: 50_000,
             id_salt: 0,
@@ -1585,7 +1588,7 @@ mod tests {
                 c.id_salt = 1;
             }
             if m == "bbc_call" && k == 2 {
-                c.best += 2;
+                c.best = c.best.saturating_add(2);
                 c.released = true;
                 c.log_at = Some(c.best);
             }
@@ -1626,7 +1629,7 @@ mod tests {
         let c = dyn_chain(true, Some(10));
         let n = dyn_node(c, |c, m, k| {
             if m == "bbc_chainInfo" && k == 2 {
-                c.best += 3;
+                c.best = c.best.saturating_add(3);
             }
         });
         assert_eq!(

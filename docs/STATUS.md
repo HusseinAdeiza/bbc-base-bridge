@@ -146,3 +146,52 @@ before. It compares that id with `eth_chainId`, reads `totalSupply` at `finalize
 BBC chain id and genesis like the relayer, checks the `VAULT` prefix against the BBC chain
 (`bbc`, `tbbc`, `rbbc`), and compares `bbc_getAccount` `code_hash` with
 `scripts/expected/vault.txt`. Any mismatch exits with 2.
+
+## Integration for the e2e test (branch `e2e/integration-r2`)
+
+Built on Techno's `base-side` @ `4557723` (BR2-1 to BR2-4 and the BR2-5 CORS change included)
+merged with `cw/bbc-side-r1` @ `3c1b63e`. Local only; nothing pushed or deployed.
+
+### Merge notes
+`relayer/relayer.mjs` (5 conflicts) and `relayer/relayer.test.mjs` (4 conflicts) were resolved by hand:
+
+- Config: one `strip0xSafe`, and `BBC_CHAIN_ID` plus `BBC_GENESIS_ID` are required with no mainnet
+  default (Base side, BR1-2). The Base-side HRP map, including testnet `tbbc`, checks the `VAULT`
+  prefix (BR1-6).
+- BBC RPC: the Base-side `readJsonBounded` byte cap is used for BBC RPC and peer responses
+  (BR1-7), and it also accepts test doubles that only implement `json()`. The BBC-side error
+  handling is kept: `rpcNotFound` is set only for `-32004` "not found" (CW-1), and a missing
+  `result` is an error. `RPC_MAX_BYTES` is the cap; `RPC_MAX_RESPONSE_BYTES` is an older alias
+  used only when `RPC_MAX_BYTES` is unset.
+- Polling: BBC-side `assertPinnedChain` and `REORG_GUARD_POLICY` (default `require`) with the
+  120-confirmation floor. Base-side staged claim signing (BR1-5) merged cleanly and is kept.
+- Releases: the BBC-side release state machine (`pending`, `sent`, `confirmed`,
+  `failed_retryable`, `final_already_released`, `manual_review`) replaces the Base-side
+  fire-and-forget `submit()`. The Base-side `ENABLE_RELEASE_CMD` gate is not carried over: it
+  existed only until the H-1 fix, and releases now run only when `RELEASE_CMD` is set. Leave
+  `RELEASE_CMD` unset until the e2e reaches the release step.
+- Tests: both suites are kept.
+
+### BR2-6: out-of-range burns go to manual review
+The Base-side L-6 check silently skipped burns with amount 0, amount over 100 BBC, or a
+non-integer amount before the BBC-side check could record them. That skip is removed
+(`relayer/relayer.mjs`, `pollBurns`). Such burns, burns to the vault, to zero, or with a bad
+recipient are stored as `manual_review` with `payload: null`, counted in `/status`
+`manualReview`, and alerted every loop. Tests: `relayer/relayer.test.mjs` (H-3/L-6 and BR2-6/L-6).
+
+### CW2-1: tip changes during the released check
+Signer `burn_released` (`signer/src/main.rs`) and relayer `burnReleasedConfirmed`
+(`relayer/relayer.mjs`) record the tip height and `best_id` before the first `released()` view
+read, after the view, and after the tail scan and final view read. "Released and not in the
+tail" counts as confirmed only if height and block id are unchanged across those reads. If the
+tip changed, blocks added after the scanned tail are scanned: a log found there decides by its
+own depth, otherwise the result is pending (signer `Unknown`, relayer `false`). A log found in
+the tail decides by its depth only if the tip is unchanged since that scan. A missing or
+malformed `best_id` is an error. Tests: signer `cw21_*` (3), relayer `CW2-1` (4); all fail on
+the previous code.
+
+### CW2-2: redirect authorization
+`scripts/verify-manual-burn.mjs` now requires `BURNER_REDIRECT_SIGNATURE` when the corrected
+recipient differs from the burned `bbcTo`. It rebuilds the EIP-191 message from
+`docs/MANUAL-REVIEW.md` section 2 and verifies it against the `Burned` event's `from`. A missing
+or invalid signature exits 2. ERC-1271 contract burners are still checked manually.
