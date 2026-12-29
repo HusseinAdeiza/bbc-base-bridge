@@ -67,6 +67,7 @@ Local branch only, not pushed. Nothing deployed. Unit tests only.
 
 Commits:
 - `0b9f01d` Vault read-only views, `burn_id` in release vote events, vendored chain crates (L-4).
+- `1937489` Signer refuses a release to the vault itself (H-3).
 - `8f2d27f` Signer H-1/H-2/M-3/M-5/L-1, relayer H-1 state machine, chain/genesis pinning, reorg policy, H-3/L-6 burn checks, solvency monitor.
 
 | Finding | Status | Where |
