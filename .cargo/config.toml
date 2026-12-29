@@ -1,0 +1,4 @@
+# The VM rejects a wasm module without a declared memory maximum. 64 pages = 4 MiB.
+# build.rs repeats the flag so an exported RUSTFLAGS cannot silently drop it.
+[target.wasm32v1-none]
+rustflags = ["-C", "link-arg=--max-memory=4194304", "-C", "link-arg=-zstack-size=65536"]

@@ -1,8 +1,9 @@
-# Put this folder in contracts/examples/vault and add it to contracts/Cargo.toml members.
 [package]
-name = "bbc-example-vault"
+name = "bbc-bridge-vault"
+description = "BBC <-> Base bridge vault: locks BBC, releases it on a 2-of-3 operator vote, with pause and release caps"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
@@ -14,3 +15,9 @@ bbc-contract-sdk.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bbc-contract-env.workspace = true
+
+[dev-dependencies]
+bbc-contract-sdk = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true
