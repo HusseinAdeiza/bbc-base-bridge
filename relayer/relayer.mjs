@@ -4,7 +4,8 @@
 // M-5 (HTTP timeouts + status checks), L-5 (fsync state save, cached static assets, 404, bounded /status).
 import http from 'node:http';
 import fs from 'node:fs';
-import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   encodeAbiParameters,
@@ -27,18 +28,33 @@ import {
 } from './evm-submitter.mjs';
 
 const env = process.env;
-for (const k of ['BBC_RPC', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
+// BR1-2: BBC_CHAIN_ID and BBC_GENESIS_ID are required; there is no mainnet default.
+for (const k of ['BBC_RPC', 'BBC_CHAIN_ID', 'BBC_GENESIS_ID', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
   if (!env[k]) throw new Error('missing env ' + k);
 }
-if (!env.OPERATOR_KEY && !(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE)) {
-  throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (prod) or OPERATOR_KEY (test)');
+// BR1-4 / M-3: keystore only. A plaintext OPERATOR_KEY is refused unless the explicit
+// test-only flag ALLOW_PLAINTEXT_OPERATOR_KEY=1 is set.
+const keystoreConfigured = Boolean(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE);
+if (env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY !== '1') {
+  throw new Error('refusing plaintext OPERATOR_KEY: use OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (ALLOW_PLAINTEXT_OPERATOR_KEY=1 is for local tests only)');
+}
+if (!keystoreConfigured && !(env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY === '1')) {
+  throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
 }
 
 const LOCKED_TOPIC = Buffer.from('VaultLocked').toString('hex').padEnd(64, '0');
-const BBC_CHAIN_ID = Number(env.BBC_CHAIN_ID || 3149922305);
+const BBC_CHAIN_ID = Number(env.BBC_CHAIN_ID);
+// BR1-6: BBC chain id -> bech32m HRP (bbc-types params.rs, bbc-crypto address.rs).
+const HRP_BY_BBC_CHAIN_ID = { 3149922305: 'bbc', 3149922306: 'tbbc', 3149922307: 'rbbc' };
+const EXPECTED_HRP = HRP_BY_BBC_CHAIN_ID[BBC_CHAIN_ID];
+if (!EXPECTED_HRP) throw new Error('BBC_CHAIN_ID must be 3149922305 (mainnet), 3149922306 (testnet) or 3149922307 (regtest)');
+const BBC_GENESIS_ID = strip0xSafe(env.BBC_GENESIS_ID);
+if (!/^[0-9a-f]{64}$/.test(BBC_GENESIS_ID)) throw new Error('BBC_GENESIS_ID must be 64 hex chars');
+function strip0xSafe(v) { return String(v ?? '').replace(/^0x/, '').toLowerCase(); }
 const BBC_MIN_CONFIRMATIONS = Math.max(120, Number(env.BBC_MIN_CONFIRMATIONS || 120));
 const EVM_CHAIN_ID = Number(env.EVM_CHAIN_ID);
 const TOKEN_ADDR = getAddress(env.TOKEN);
+const MAX_BURN = 100n * 10n ** 18n; // must equal WrappedBBC.MAX_BURN and vault MAX_RELEASE
 const EVM_RESCAN_BLOCKS = Math.max(0, Number(env.EVM_RESCAN_BLOCKS || 5));
 const RPC_TIMEOUT_MS = Number(env.RPC_TIMEOUT_MS || 15_000);
 
@@ -50,10 +66,43 @@ const decodedVault = decodeBbcAddress(vaultAddr);
 if (decodedVault.hex !== VAULT_HEX) {
   throw new Error('VAULT bech32m payload does not match VAULT_HEX');
 }
+// BR1-6: the VAULT prefix must match the configured BBC network.
+if (decodedVault.hrp !== EXPECTED_HRP) {
+  throw new Error('VAULT prefix ' + decodedVault.hrp + ' does not match BBC_CHAIN_ID ' + BBC_CHAIN_ID + ' (expected ' + EXPECTED_HRP + '1...)');
+}
 
 // M-3: Prefer encrypted V3 keystore with 0600 permission check; fallback to OPERATOR_KEY for tests.
+// BR1-4 / M-3: Windows has no POSIX mode bits. Check the ACL instead: only the current
+// user, SYSTEM and Administrators may appear. Fails closed if icacls cannot be read.
+export function windowsAclIsPrivate(icaclsOutput, filePath, username) {
+  const allowed = new Set(['nt authority\\system', 'builtin\\administrators', String(username).toLowerCase()]);
+  const lines = String(icaclsOutput).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let entries = 0;
+  for (let line of lines) {
+    if (line.toLowerCase().startsWith(String(filePath).toLowerCase())) line = line.slice(String(filePath).length).trim();
+    if (/successfully processed/i.test(line)) continue;
+    const m = line.match(/^(.+?):\(/);
+    if (!m) continue;
+    entries++;
+    if (!allowed.has(m[1].trim().toLowerCase())) return false;
+  }
+  return entries > 0;
+}
+
 function checkMode0600(filePath) {
-  if (process.platform === 'win32') return;
+  if (process.platform === 'win32') {
+    let out;
+    try {
+      out = execFileSync('icacls', [filePath], { encoding: 'utf8', timeout: 15_000 });
+    } catch {
+      throw new Error('cannot read Windows ACL for ' + filePath + '; refusing to load key material');
+    }
+    const user = (process.env.USERDOMAIN ? process.env.USERDOMAIN + '\\' : '') + (process.env.USERNAME || '');
+    if (!windowsAclIsPrivate(out, filePath, user)) {
+      throw new Error('refusing insecure Windows ACL on ' + filePath + ' (only the owner, SYSTEM and Administrators may have access)');
+    }
+    return;
+  }
   const st = fs.statSync(filePath);
   if ((st.mode & 0o077) !== 0) {
     throw new Error('refusing insecure permissions on ' + filePath + ' (must be 0600)');
@@ -61,7 +110,7 @@ function checkMode0600(filePath) {
 }
 
 function loadOperatorAccount() {
-  if (env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE) {
+  if (keystoreConfigured) {
     checkMode0600(env.OPERATOR_KEYSTORE_FILE);
     checkMode0600(env.OPERATOR_KEYSTORE_PASSWORD_FILE);
     const json = fs.readFileSync(env.OPERATOR_KEYSTORE_FILE, 'utf8');
@@ -97,6 +146,12 @@ const save = () => {
     fs.closeSync(fd);
   }
   fs.renameSync(tmp, file);
+  // L-5: fsync the directory so the rename itself survives power loss (POSIX only).
+  if (process.platform !== 'win32') {
+    const dir = path.dirname(path.resolve(file));
+    const dfd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+  }
 };
 
 // Multi-RPC fallback transport for Base.
@@ -108,6 +163,35 @@ const evm = createPublicClient({ transport: evmTransport });
 const evmWallet = createWalletClient({ account, transport: evmTransport });
 const run = promisify(execFile);
 
+const RPC_MAX_BYTES = Number(env.RPC_MAX_BYTES || 4 * 1024 * 1024);
+const PEER_MAX_BYTES = Number(env.PEER_MAX_BYTES || 64 * 1024);
+
+// BR1-7 / M-5: read a response body with a hard byte cap, checking Content-Length first
+// and counting streamed bytes (a missing or lying Content-Length cannot bypass the cap).
+export async function readJsonBounded(res, maxBytes) {
+  const declared = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error('response too large: ' + declared + ' > ' + maxBytes);
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();
+    if (Buffer.byteLength(text) > maxBytes) throw new Error('response too large');
+    return JSON.parse(text);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error('response too large: > ' + maxBytes);
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
 // M-5: Enforce HTTP status check and AbortSignal.timeout on every BBC RPC call.
 async function rpc(method, params = {}) {
   const res = await fetch(env.BBC_RPC, {
@@ -117,7 +201,7 @@ async function rpc(method, params = {}) {
     signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
   });
   if (res.ok === false) throw new Error('BBC RPC HTTP ' + res.status);
-  const body = await res.json();
+  const body = await readJsonBounded(res, RPC_MAX_BYTES);
   if (body.error) throw new Error(body.error.message);
   return body.result;
 }
@@ -148,7 +232,7 @@ export function computeBurnId(burnNonce) {
   );
 }
 
-async function sign(log) {
+async function sign(log, target = state.claims) {
   const d = Buffer.from(strip0x(log.data), 'hex');
   if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
   if (strip0x(log.topic) !== LOCKED_TOPIC || d.length !== 76) return;
@@ -168,7 +252,7 @@ async function sign(log) {
   const amount = le(d.subarray(60, 76));
   const claimId = computeClaimId(bbcTxId, bbcEventIndex);
 
-  if (state.claims[claimId]) return;
+  if (state.claims[claimId] || target[claimId]) return;
 
   const claim = {
     claimId,
@@ -189,17 +273,20 @@ async function sign(log) {
     message: claimMessage(BBC_CHAIN_ID, VAULT_HEX, claim),
   });
 
-  state.claims[claimId] = { ...claim, signer: account.address, signature };
+  target[claimId] = { ...claim, signer: account.address, signature };
 }
 
 async function poll() {
   const info = await rpc('bbc_chainInfo');
-  if (info.chain_id !== undefined && Number(info.chain_id) !== BBC_CHAIN_ID) {
+  // BR1-2: fail closed when the node omits either field or either differs.
+  if (!info || info.chain_id === undefined || info.chain_id === null) throw new Error('BBC_RPC chain_id missing');
+  if (Number(info.chain_id) !== BBC_CHAIN_ID) {
     throw new Error('BBC_RPC chain_id mismatch: got ' + info.chain_id + ', expected ' + BBC_CHAIN_ID);
   }
-  if (env.BBC_GENESIS_ID && strip0x(info.genesis_id) !== strip0x(env.BBC_GENESIS_ID)) {
-    throw new Error('BBC_RPC genesis_id mismatch');
+  if (typeof info.genesis_id !== 'string' || !/^(0x)?[0-9a-fA-F]{64}$/.test(info.genesis_id)) {
+    throw new Error('BBC_RPC genesis_id missing or malformed');
   }
+  if (strip0x(info.genesis_id) !== BBC_GENESIS_ID) throw new Error('BBC_RPC genesis_id mismatch');
   if (!info.finality?.reorg_guard_enforced && env.ALLOW_WITHOUT_REORG_GUARD !== '1') {
     return console.warn('reorg guard off, waiting');
   }
@@ -230,7 +317,11 @@ async function poll() {
       cursor = page.next_cursor;
     } while (cursor);
 
-    for (const log of rangeLogs) await sign(log);
+    // BR1-5: sign into a temporary map and merge only after every log in the range
+    // succeeded, so a malformed log mid-range leaves nothing visible in state.claims.
+    const staged = {};
+    for (const log of rangeLogs) await sign(log, staged);
+    Object.assign(state.claims, staged);
     state.next = to + 1;
     save();
   }
@@ -279,6 +370,11 @@ async function pollBurns(client = evm) {
     }
     const key = expectedId.toLowerCase();
     if (state.releases[key]) continue;
+    // L-6: only amounts the vault can release (0 < amount <= MAX_BURN = 100 BBC, fits u128).
+    if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_BURN) {
+      console.error('ignoring Burned log with out-of-range amount for nonce ' + args.burnNonce);
+      continue;
+    }
 
     const le16 = Buffer.from(args.amount.toString(16).padStart(32, '0'), 'hex').reverse().toString('hex');
     state.releases[key] = {
@@ -298,8 +394,16 @@ async function pollBurns(client = evm) {
   save();
 }
 
+let warnedRelease = false;
 async function submit() {
   if (!env.RELEASE_CMD) return;
+  // H-1: the current signer exits 0 before inclusion is confirmed, so releases stay
+  // disabled until the BBC-side H-1 fix has passed review and ENABLE_RELEASE_CMD=1 is set.
+  if (env.ENABLE_RELEASE_CMD !== '1') {
+    if (!warnedRelease) console.warn('RELEASE_CMD is set but disabled (H-1): set ENABLE_RELEASE_CMD=1 only after the BBC-side H-1 fix passes review');
+    warnedRelease = true;
+    return;
+  }
   for (const r of Object.values(state.releases).filter((x) => !x.submitted)) {
     r.attempts = (r.attempts || 0) + 1;
     try {
@@ -332,7 +436,7 @@ async function submitClaims(client = evm, wallet = evmWallet) {
           signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
         });
         if (!r.ok) continue;
-        const list = await r.json();
+        const list = await readJsonBounded(r, PEER_MAX_BYTES);
         const match = Array.isArray(list)
           ? list.find((c) => c.claimId === claim.claimId && c.signature)
           : null;
@@ -356,8 +460,14 @@ async function submitClaims(client = evm, wallet = evmWallet) {
         pending: sub,
         maxGasWei,
         dryRun,
+        persist: async (rec) => {
+          if (rec === null) delete state.submissions[claim.claimId];
+          else state.submissions[claim.claimId] = rec;
+          save();
+        },
       });
-      state.submissions[claim.claimId] = { ...sub, ...res };
+      if (res.status === 'reverted') delete state.submissions[claim.claimId];
+      else state.submissions[claim.claimId] = { ...state.submissions[claim.claimId], ...res };
       save();
     } catch (e) {
       console.error('submitClaim', claim.claimId, e.message);

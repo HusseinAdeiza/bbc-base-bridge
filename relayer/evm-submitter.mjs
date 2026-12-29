@@ -117,6 +117,7 @@ export async function submitClaimTx({
   stuckMs = 120_000,
   dryRun = true,
   nowMs = Date.now,
+  persist = async () => {},
 }) {
   // 1. Idempotency: check on-chain claimed status first.
   const already = await publicClient.readContract({
@@ -129,12 +130,36 @@ export async function submitClaimTx({
     return { status: 'already_claimed', txHash: pending?.txHash ?? null };
   }
 
+  // 1b. A persisted intent without a tx hash means we crashed between persisting and
+  //     learning the hash (BR1-9). Resolve it without ever sending a new nonce blindly.
+  if (pending && !pending.txHash && pending.nonce != null) {
+    const [latest, pend] = await Promise.all([
+      publicClient.getTransactionCount({ address: submitterAddress, blockTag: 'latest' }),
+      publicClient.getTransactionCount({ address: submitterAddress, blockTag: 'pending' }),
+    ]);
+    if (latest > Number(pending.nonce)) {
+      // Something with that nonce was mined. Not claimed (checked above), so it reverted.
+      await persist(null);
+      return { status: 'reverted', txHash: null, nonce: pending.nonce };
+    }
+    if (pend > Number(pending.nonce)) {
+      return { status: 'pending', txHash: null, nonce: pending.nonce };
+    }
+    // Nonce unused: the tx never reached the network. Drop the intent and rebuild below.
+    pending = null;
+  }
+
   // 2. If a previous tx is tracked, check its receipt before EVER sending again.
   if (pending?.txHash) {
     let receipt = null;
     try {
       receipt = await publicClient.getTransactionReceipt({ hash: pending.txHash });
-    } catch {
+    } catch (e) {
+      // BR1-9: only "receipt not found" means not mined. Any other lookup error is
+      // unknown: never replace or resend on an unknown state.
+      if (e?.name !== 'TransactionReceiptNotFoundError') {
+        return { status: 'unknown', txHash: pending.txHash, nonce: pending.nonce, reason: 'receipt lookup failed' };
+      }
       receipt = null;
     }
     if (receipt) {
@@ -148,8 +173,10 @@ export async function submitClaimTx({
         if (!verified) throw new Error('receipt succeeded but isClaimed is still false');
         return { status: 'confirmed', txHash: pending.txHash, blockNumber: Number(receipt.blockNumber) };
       }
-      // Reverted receipt: clear pending so a fresh nonce can be evaluated if still valid.
-      pending = null;
+      // Reverted receipt: the nonce is consumed. Clear the record and let the next
+      // pass evaluate a fresh nonce if the claim is still valid.
+      await persist(null);
+      return { status: 'reverted', txHash: pending.txHash, nonce: pending.nonce };
     } else {
       const age = nowMs() - Number(pending.sentAt || 0);
       if (age < stuckMs) {
@@ -178,6 +205,9 @@ export async function submitClaimTx({
   if (BigInt(sortedSigs.length) < needed) {
     return { status: 'waiting_signatures', have: sortedSigs.length, need: Number(needed) };
   }
+  // BR1-1: claim() requires exactly `threshold` signatures. When all 3 operators have
+  // signed, keep only the first `threshold` after sorting.
+  const claimSigs = sortedSigs.slice(0, Number(needed));
 
   const args = [
     claim.bbcTxId,
@@ -185,7 +215,7 @@ export async function submitClaimTx({
     BigInt(claim.lockNonce),
     getAddress(claim.to),
     BigInt(claim.amount),
-    sortedSigs,
+    claimSigs,
   ];
 
   // 4. Pre-flight simulate.
@@ -234,6 +264,7 @@ export async function submitClaimTx({
 
   if (dryRun) {
     return {
+      sigCount: claimSigs.length,
       status: 'dry_run',
       nonce,
       gas: String(gas),
@@ -242,6 +273,18 @@ export async function submitClaimTx({
       worstCaseWei: String(worstCaseWei),
     };
   }
+
+  // BR1-9: persist the intent (nonce) BEFORE broadcasting, so a crash between send and
+  // save cannot lead to a second send with a new nonce. A record without txHash is
+  // resolved on the next pass by comparing nonces and isClaimed.
+  await persist({
+    status: 'sending',
+    txHash: null,
+    nonce,
+    maxFeePerGas: String(maxFeePerGas),
+    maxPriorityFeePerGas: String(maxPriorityFeePerGas),
+    sentAt: nowMs(),
+  });
 
   const txHash = await walletClient.writeContract({
     address: tokenAddress,
