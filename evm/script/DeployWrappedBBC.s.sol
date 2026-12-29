@@ -25,7 +25,14 @@ contract DeployWrappedBBC is Script {
             block.chainid == BASE_MAINNET ? string("Wrapped BBC") : string("Wrapped BBC (Base Sepolia)")
         );
         string memory tokenSymbol = vm.envOr("TOKEN_SYMBOL", string("wBBC"));
-        uint32 bbcChainId = uint32(vm.envOr("BBC_CHAIN_ID", uint256(3_149_922_305)));
+        // BR1-2: no mainnet default. BBC_CHAIN_ID must be set explicitly
+        // (3149922305 mainnet, 3149922306 testnet, 3149922307 regtest).
+        uint256 bbcChainIdRaw = vm.envUint("BBC_CHAIN_ID");
+        require(
+            bbcChainIdRaw == 3_149_922_305 || bbcChainIdRaw == 3_149_922_306 || bbcChainIdRaw == 3_149_922_307,
+            "BBC_CHAIN_ID must be 3149922305, 3149922306 or 3149922307"
+        );
+        uint32 bbcChainId = uint32(bbcChainIdRaw);
         bytes32 bbcVault = vm.envBytes32("BBC_VAULT_HEX");
 
         address[] memory ops = new address[](3);
@@ -35,7 +42,9 @@ contract DeployWrappedBBC is Script {
         uint256 threshold = vm.envOr("THRESHOLD", uint256(2));
         address admin = vm.envAddress("ADMIN");
         address guardian = vm.envAddress("GUARDIAN");
-        bool deployTimelock = vm.envOr("DEPLOY_TIMELOCK", false);
+        // Sepolia/mainnet condition: deploy behind a TimelockController unless explicitly waived.
+        bool deployTimelock = vm.envOr("DEPLOY_TIMELOCK", true);
+        require(deployTimelock || vm.envOr("ALLOW_NO_TIMELOCK", false), "DEPLOY_TIMELOCK=false requires ALLOW_NO_TIMELOCK=1");
 
         vm.startBroadcast();
 
@@ -68,6 +77,12 @@ contract DeployWrappedBBC is Script {
         // Post-deploy verification
         require(token.decimals() == 18, "decimals != 18");
         require(token.bbcChainId() == bbcChainId, "bbcChainId mismatch");
+        require(uint256(token.bbcChainId()) == vm.envUint("BBC_CHAIN_ID"), "bbcChainId() != BBC_CHAIN_ID");
+        require(deployTimelock == (address(timelock) != address(0)), "timelock missing");
+        if (deployTimelock) {
+            require(token.hasRole(token.DEFAULT_ADMIN_ROLE(), address(timelock)), "admin is not timelock");
+            require(!token.hasRole(token.DEFAULT_ADMIN_ROLE(), admin), "admin EOA must not hold admin role directly");
+        }
         require(token.bbcVault() == bbcVault, "bbcVault mismatch");
         require(token.threshold() == threshold, "threshold mismatch");
         require(token.operatorCount() == 3, "operatorCount != 3");
