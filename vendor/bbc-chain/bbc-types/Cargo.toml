@@ -1,0 +1,16 @@
+[package]
+name = "bbc-types"
+description = "Blazar Bot Chain core types: amounts, headers, transactions, canonical encoding, chain params"
+version = "0.1.0-beta.2"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[dependencies]
+bbc-crypto = { path = "../bbc-crypto" }
+ruint = { version = "=1.21.1", default-features = false }
+thiserror = { version = "2", default-features = false }
+
+[lints]
+workspace = true

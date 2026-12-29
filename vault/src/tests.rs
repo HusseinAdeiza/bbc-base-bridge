@@ -251,3 +251,84 @@ fn placeholder_or_duplicate_operators_are_not_configured() {
     assert!(!configured(&[[1; 32], [2; 32], [0; 32]]));
     assert!(configured(&TEST_OPERATORS));
 }
+
+fn view(
+    h: &mut MockHost,
+    f: fn(&mut MockHost) -> Result<()>,
+    input: &[u8],
+    value: u128,
+) -> Result<Vec<u8>> {
+    h.value = value;
+    let r = h.run(USER, input, f);
+    h.value = 0;
+    r
+}
+
+#[test]
+fn release_vote_event_carries_burn_id() {
+    let mut h = host();
+    let p = proposal(7, RECIP, ONE_BBC);
+    release_as(&mut h, OP1, &p).unwrap();
+    let (topic_, data) = h.events.last().unwrap().clone();
+    assert_eq!(topic_, VOTE);
+    assert_eq!(data.len(), 35);
+    assert_eq!(&data[..3], &[1, 0, 1]);
+    assert_eq!(&data[3..], &[7u8; 32]);
+    // Pause votes keep the 3-byte layout.
+    h.events.clear();
+    h.run(OP1, &[], pause).unwrap();
+    let (_, data) = h.events.last().unwrap().clone();
+    assert_eq!(data, vec![2, 0, 1]);
+}
+
+#[test]
+fn views_report_paused_daily_remaining_and_day_index() {
+    let mut h = host();
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![0]);
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        DAILY_RELEASE_LIMIT.to_le_bytes()
+    );
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS).to_le_bytes()
+    );
+    // Three releases of 100 BBC today: 700 BBC left.
+    for burn in 0..3u8 {
+        released(&mut h, burn, MAX_RELEASE).unwrap();
+    }
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        (DAILY_RELEASE_LIMIT - 3 * MAX_RELEASE).to_le_bytes()
+    );
+    // Next day the allowance is full again.
+    h.height += DAY_BLOCKS;
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        DAILY_RELEASE_LIMIT.to_le_bytes()
+    );
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS + 1).to_le_bytes()
+    );
+    // Pause shows up.
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![1]);
+}
+
+#[test]
+fn views_reject_input_and_value_and_change_nothing() {
+    let mut h = host();
+    let before = h.storage.clone();
+    for f in [
+        paused as fn(&mut MockHost) -> Result<()>,
+        daily_remaining,
+        day_index,
+    ] {
+        assert_eq!(view(&mut h, f, &[1], 0), Err(Error::InvalidArgument));
+        assert_eq!(view(&mut h, f, &[], 1), Err(Error::InvalidArgument));
+    }
+    assert_eq!(h.storage, before);
+    assert!(h.events.is_empty());
+}

@@ -4,20 +4,36 @@
 //!
 //! ```text
 //! bbc-bridge-signer <release-payload-hex>   # burn_id[32] | bbc_to[32] | amount u128 LE (80 bytes)
-//! bbc-bridge-signer pause
-//! bbc-bridge-signer unpause
+//! bbc-bridge-signer pause --yes
+//! bbc-bridge-signer unpause --yes
 //! ```
 //!
 //! Configuration comes from the environment (see .env.example):
 //! KEYSTORE_FILE, KEYSTORE_PASSWORD_FILE, VAULT, BBC_RPC (default http://127.0.0.1:8645/rpc),
 //! BBC_NETWORK (mainnet|testnet|regtest, default mainnet), GAS_LIMIT (default 3000000),
-//! MAX_STORAGE_DEPOSIT (base units, default 100000000000000000 = 0.1 BBC), DRY_RUN=1.
+//! MAX_STORAGE_DEPOSIT (base units, default 100000000000000000 = 0.1 BBC), DRY_RUN=1,
+//! BBC_CHAIN_ID (default 3149922305 = mainnet), BBC_GENESIS_ID (default mainnet genesis),
+//! BBC_MIN_CONFIRMATIONS (default 120, never below 120), CONFIRM_WAIT_SECS (default 600),
+//!
+//! CONFIRM_POLL_SECS (default 10).
+//!
+//! The node must report exactly the pinned BBC_CHAIN_ID and BBC_GENESIS_ID, otherwise the
+//! signer refuses to sign. KEYSTORE_FILE and KEYSTORE_PASSWORD_FILE must not be readable or
+//! writable by group/other (mode 0600 or stricter) on Unix.
+//!
+//! Machine-readable stdout lines for the relayer (RELEASE_CMD):
+//! `txid <hex>` (signed txid, printed before broadcast), `valid_until <height>`,
+//! `release_status confirmed|already_released|pending|failed|dry_run|rejected`.
 //!
 //! Secrets are read from files only, never from argv, and are never printed. Output is the
 //! operator address, the txid and the simulation status.
 //!
-//! Exit codes: 0 sent (or dry run ok, or burn already released), 2 bad input/config,
-//! 3 simulation refused or reverted, 4 RPC failure.
+//! Exit codes: 0 only when the transaction is included with a `success` receipt at
+//! >= BBC_MIN_CONFIRMATIONS, or a release is proven done by a confirmed `VaultReleased` log
+//! for the same burn id; 2 bad input/config; 3 simulation refused or reverted;
+//! 4 RPC failure; 5 pending (broadcast but not confirmed within CONFIRM_WAIT_SECS, or the
+//! wait hit an RPC error); 6 included but failed (retryable); 10 dry run ok (nothing sent);
+//! 11 manual pause/unpause without --yes.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -45,8 +61,52 @@ fn env_req(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| fail(2, &format!("missing env {name}")))
 }
 
+/// Largest HTTP response accepted from the node (M-5).
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Split `host[:port]` or `[v6]:port` into (host, dial address). Bracketed IPv6 keeps its
+/// brackets in the dial address, which `ToSocketAddrs` understands (L-1).
+fn split_host(hostport: &str) -> Result<(String, String), String> {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or("BBC_RPC: unterminated IPv6 host")?;
+        if !(after.is_empty() || after.starts_with(':')) {
+            return Err("BBC_RPC: bad IPv6 host".into());
+        }
+        let dial = if after.is_empty() {
+            format!("[{host}]:80")
+        } else {
+            hostport.to_string()
+        };
+        return Ok((host.to_ascii_lowercase(), dial));
+    }
+    if hostport.matches(':').count() > 1 {
+        return Err("BBC_RPC: IPv6 hosts must be bracketed".into());
+    }
+    let (host, port) = match hostport.split_once(':') {
+        Some((h, p)) => (h, p),
+        None => (hostport, "80"),
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("BBC_RPC: bad port".into());
+    }
+    Ok((host.to_ascii_lowercase(), format!("{host}:{port}")))
+}
+
+/// True only for loopback hosts: localhost, ::1, or 127.0.0.0/8.
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 /// Minimal HTTP/1.1 JSON-RPC client for a loopback node (plain http only).
 fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
+    use std::net::ToSocketAddrs;
     let rest = url
         .strip_prefix("http://")
         .ok_or("BBC_RPC must be http:// on loopback")?;
@@ -54,13 +114,20 @@ fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let host = hostport.split(':').next().unwrap_or("");
-    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+    let (host, dial) = split_host(hostport)?;
+    if !is_loopback_host(&host) {
         return Err("BBC_RPC must be loopback (use an SSH tunnel for a remote node)".into());
     }
+    let addr = dial
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve: {e}"))?
+        .find(|a| a.ip().is_loopback())
+        .ok_or("BBC_RPC did not resolve to a loopback address")?;
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-    let mut s = TcpStream::connect(hostport).map_err(|e| format!("connect: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    let mut s =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(IO_TIMEOUT)).ok();
+    s.set_write_timeout(Some(IO_TIMEOUT)).ok();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -68,9 +135,21 @@ fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
     s.write_all(req.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|e| format!("read: {e}"))?;
+    s.take(MAX_RESPONSE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read: {e}"))?;
+    if raw.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!("{method}: response larger than {MAX_RESPONSE_BYTES} bytes"));
+    }
     let text = String::from_utf8_lossy(&raw);
     let (head, payload) = text.split_once("\r\n\r\n").ok_or("bad HTTP response")?;
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let proto_ok = parts.next().map(|p| p.starts_with("HTTP/1.")).unwrap_or(false);
+    let code = parts.next().unwrap_or("");
+    if !proto_ok || code != "200" {
+        return Err(format!("{method}: HTTP status {}", if code.is_empty() { "missing" } else { code }));
+    }
     let payload = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
@@ -114,12 +193,36 @@ fn hex32(s: &str) -> Option<Hash32> {
     Some(Hash32(b.try_into().ok()?))
 }
 
+/// M-3: refuse secret files that group or others can read or write. On Unix the file must
+/// be a regular file owned-readable with no permission bits for group/other (0600, 0400).
+fn check_private_file(path: &str, label: &str) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|_| format!("cannot stat {label}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{label} has mode {mode:04o}; it must be 0600 (chmod 600 it)"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Ok(())
+}
+
 fn load_key() -> MlDsa65Keypair {
     let path = env_req("KEYSTORE_FILE");
     let pass_path = env_req("KEYSTORE_PASSWORD_FILE");
+    check_private_file(&path, "KEYSTORE_FILE").unwrap_or_else(|e| fail(2, &e));
+    check_private_file(&pass_path, "KEYSTORE_PASSWORD_FILE").unwrap_or_else(|e| fail(2, &e));
     let blob = std::fs::read(&path).unwrap_or_else(|_| fail(2, "cannot read KEYSTORE_FILE"));
     let mut pass =
-        std::fs::read(pass_path).unwrap_or_else(|_| fail(2, "cannot read KEYSTORE_PASSWORD_FILE"));
+        std::fs::read(&pass_path).unwrap_or_else(|_| fail(2, "cannot read KEYSTORE_PASSWORD_FILE"));
     while matches!(pass.last(), Some(b'\n' | b'\r')) {
         pass.pop();
     }
