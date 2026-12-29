@@ -27,7 +27,7 @@
 
 | Key / Role | Purpose | Storage | Never Co-Located With |
 |---|---|---|---|
-| **Operator 1/2/3 EVM key** | Signs EIP-712 `Claim` digests only (holds minimal ETH only if `SUBMIT_CLAIMS=1`) | Encrypted Ethereum V3 keystore (`OPERATOR_KEYSTORE_FILE`, `0600`) + separate password file (`0600`) outside `/workspace` | Any other operator key or admin key |
+| **Operator 1/2/3 EVM key** | Signs EIP-712 `Claim` digests only (holds minimal ETH only if `SUBMIT_CLAIMS=1`) | Encrypted Ethereum V3 keystore (`OPERATOR_KEYSTORE_FILE`, `0600`, or a Windows ACL limited to the owner, SYSTEM and Administrators) + separate password file (`0600`) outside `/workspace`. Plaintext `OPERATOR_KEY` is refused unless `ALLOW_PLAINTEXT_OPERATOR_KEY=1` (local tests only) | Any other operator key or admin key |
 | **Operator 1/2/3 BBC key** | Signs `vault.release` / `pause` / `unpause` via `bbc-bridge-signer` | Encrypted `BBCKEYS1` keystore (`0600`) + password file (`0600`) | Any other operator key |
 | **Deployer key** | One-time `DeployWrappedBBC` broadcast | Ephemeral hardware/keystore wallet; receives **zero** post-deploy roles | Admin / Operators |
 | **`DEFAULT_ADMIN_ROLE`** | `unpause()`, `rotateOperator()`, `addOperator()`, `removeOperator()`, `setThreshold()` | **OpenZeppelin `TimelockController`** (48h delay on mainnet) whose proposer/executor is a **Safe 2-of-3 multisig** on hardware signers | Hot relayer hosts |
@@ -80,7 +80,7 @@ Rather than exposing home PCs directly to the public internet, each operator's r
 ## 5. Production Relayer Operations & Monitoring
 
 ### Finality & Reorg Policy
-- **BBC -> Base:** Wait for `max(120, bbc_chainInfo.finality.recommended_confirmations)` blocks (~60 min; BBC max reorg depth is 100). Buffer all `bbc_getLogs` pages for a range before signing any claim (`M-1`). Fail closed on `unavailable_blocks` or `chain_id`/`genesis_id` mismatch.
+- **BBC -> Base:** Wait for `max(120, bbc_chainInfo.finality.recommended_confirmations)` blocks (~60 min; BBC max reorg depth is 100). Buffer all `bbc_getLogs` pages for a range before signing any claim (`M-1`). Fail closed on `unavailable_blocks`. `BBC_CHAIN_ID` and `BBC_GENESIS_ID` are required at startup (no defaults), and the relayer fails closed if the node omits `chain_id` or `genesis_id` or either differs (BR1-2). The `VAULT` bech32m prefix must match `BBC_CHAIN_ID` (BR1-6). Pages are signed into a temporary map that is merged only after the whole range succeeds (BR1-5).
 - **Base -> BBC:** Scan `Burned` events strictly up to Base `finalized` block tag (Ethereum L1 finality, immune to L2 sequencer reorgs), with 5-block idempotent rescan overlap and adaptive `eth_getLogs` chunk halving (500 -> 10 blocks).
 - **RPC CU Budget (Base):** Polling `eth_blockNumber`/`getBlock(finalized)` + 1 `eth_getLogs` every 30s = ~2,880 polls/day (~86k polls/month), comfortably inside free tiers.
 
