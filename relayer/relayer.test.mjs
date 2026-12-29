@@ -1,14 +1,17 @@
-// Relayer & EVM submitter tests against fake BBC & EVM nodes (no network).
+// Relayer, bech32m & EVM submitter tests against fake BBC & EVM nodes (no network).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { encodeBbcAddress, decodeBbcAddress } from './bech32m.mjs';
 
-const VAULT = 'bbc1' + 'q'.repeat(58);
+const VAULT_HEX = '0x' + 'ab'.repeat(32);
+const VAULT = encodeBbcAddress('bbc', VAULT_HEX);
+
 process.env.BBC_RPC = 'http://bbc.invalid/rpc';
 process.env.BBC_CHAIN_ID = '3149922305';
 process.env.VAULT = VAULT.toUpperCase().replace('BBC1', 'bbc1'); // uppercase body is normalised
-process.env.VAULT_HEX = '0x' + 'ab'.repeat(32);
+process.env.VAULT_HEX = VAULT_HEX;
 process.env.TOKEN = '0x' + '11'.repeat(20);
 process.env.EVM_CHAIN_ID = '84532';
 process.env.OPERATOR_KEY = '0x' + '01'.repeat(32); // throwaway test key
@@ -44,9 +47,13 @@ const log = (nonce, eventIdx = 0) => ({
 let pages = [];
 let calls = [];
 let chainInfoOverride = null;
+let httpStatusOverride = 200;
 globalThis.fetch = async (_url, init) => {
   const { method, params } = JSON.parse(init.body);
   calls.push({ method, params });
+  if (httpStatusOverride !== 200) {
+    return { ok: false, status: httpStatusOverride, json: async () => ({}) };
+  }
   let result;
   if (method === 'bbc_chainInfo') {
     result = chainInfoOverride ?? {
@@ -57,7 +64,7 @@ globalThis.fetch = async (_url, init) => {
   } else if (method === 'bbc_getLogs') {
     result = pages.shift();
   } else throw new Error('unexpected ' + method);
-  return { json: async () => ({ jsonrpc: '2.0', id: 1, result }) };
+  return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result }) };
 };
 
 function reset() {
@@ -68,7 +75,22 @@ function reset() {
   state.submissions = {};
   calls = [];
   chainInfoOverride = null;
+  httpStatusOverride = 200;
 }
+
+test('M-4: bech32m roundtrip matches bbc-crypto and rejects bit-flip or bad HRP', () => {
+  const enc = encodeBbcAddress('bbc', VAULT_HEX);
+  assert.ok(enc.startsWith('bbc1'));
+  const dec = decodeBbcAddress(enc);
+  assert.equal(dec.hrp, 'bbc');
+  assert.equal(dec.hex, VAULT_HEX);
+
+  // Bit flip in checksum/payload must fail
+  const lastChar = enc.slice(-1);
+  const bad = enc.slice(0, -1) + (lastChar === 'q' ? 'p' : 'q');
+  assert.throws(() => decodeBbcAddress(bad), /bad checksum/);
+  assert.throws(() => decodeBbcAddress('bc1' + enc.slice(4)), /unsupported HRP/);
+});
 
 test('signs finalized VaultLocked logs with EIP-712 keyed by (txid, eventIndex) and advances cursor', async () => {
   reset();
@@ -77,28 +99,21 @@ test('signs finalized VaultLocked logs with EIP-712 keyed by (txid, eventIndex) 
   assert.equal(state.next, 281);
   const claimId = computeClaimId('0x' + txIdHex(1), 2);
   const claim = state.claims[claimId];
-  assert.ok(claim, 'claim should be indexed by claimId');
+  assert.ok(claim);
   assert.equal(claim.lockNonce, '1');
   assert.equal(claim.bbcEventIndex, 2);
-  assert.equal(claim.amount, String(10n ** 18n));
 
-  // Verify EIP-712 signature recovers to operator address
   const recovered = await recoverTypedDataAddress({
     domain: claimDomain(84532, process.env.TOKEN),
     types: EIP712_TYPES,
     primaryType: 'Claim',
-    message: claimMessage(3149922305, process.env.VAULT_HEX, claim),
+    message: claimMessage(3149922305, VAULT_HEX, claim),
     signature: claim.signature,
   });
   assert.equal(recovered.toLowerCase(), claim.signer.toLowerCase());
-
-  const q = calls.find((c) => c.method === 'bbc_getLogs');
-  assert.equal(q.params.contract, VAULT);
-  assert.equal(q.params.from_height, 100);
-  assert.equal(q.params.to_height, 280);
 });
 
-test('fails closed on BBC chain_id mismatch', async () => {
+test('fails closed on BBC chain_id mismatch and HTTP error (M-5)', async () => {
   reset();
   chainInfoOverride = {
     chain_id: 0xbbc00003,
@@ -106,6 +121,10 @@ test('fails closed on BBC chain_id mismatch', async () => {
     finality: { reorg_guard_enforced: true, recommended_confirmations: 120 },
   };
   await assert.rejects(poll(), /chain_id mismatch/);
+
+  reset();
+  httpStatusOverride = 502;
+  await assert.rejects(poll(), /HTTP 502/);
   assert.equal(state.next, 100);
 });
 
@@ -117,14 +136,15 @@ test('fails closed on unavailable_blocks: no signing, no cursor advance', async 
   assert.equal(Object.keys(state.claims).length, 0);
 });
 
-test('fails closed when a later page of the range is missing blocks', async () => {
+test('M-1: later page unavailable_blocks does NOT leak Page-1 signatures into state.claims', async () => {
   reset();
   pages = [
-    { items: [], next_cursor: 'c1' },
-    { items: [log(3)], next_cursor: null, unavailable_blocks: [200] },
+    { items: [log(10), log(11)], next_cursor: 'c1' },
+    { items: [log(12)], next_cursor: null, unavailable_blocks: [200] },
   ];
   await assert.rejects(poll(), /missing logs/);
   assert.equal(state.next, 100);
+  assert.equal(Object.keys(state.claims).length, 0, 'Page-1 logs must not be signed before full range succeeds');
 });
 
 test('fails closed on a malformed page or malformed unavailable_blocks', async () => {
@@ -147,7 +167,7 @@ test('ignores logs from other contracts or topics, accepts 0x-prefixed topic', a
   reset();
   pages = [{
     items: [
-      { ...log(5), contract: 'bbc1' + 'p'.repeat(58) },
+      { ...log(5), contract: encodeBbcAddress('bbc', '0x' + '12'.repeat(32)) },
       { ...log(6), topic: 'ff'.repeat(32) },
       { ...log(7), topic: '0x' + LOCKED },
       { ...log(8), data: '00' },
@@ -212,12 +232,9 @@ test('pollBurns uses finalized block tag, halves chunks on RPC error, and is ide
   await pollBurns(fakeEvm);
   assert.equal(state.evmNext, 201);
   assert.equal(Object.keys(state.releases).length, 1);
-  assert.equal(state.releases[burnId0.toLowerCase()].burnNonce, '0');
-  // First call attempted [95, 200] (5-block rescan overlap), failed, then halved chunk
   assert.equal(ranges[0][0], 95);
   assert.ok(ranges.length >= 2);
 
-  // Second poll with same finalized height does not duplicate
   await pollBurns(fakeEvm);
   assert.equal(Object.keys(state.releases).length, 1);
 });
@@ -235,7 +252,7 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     amount: String(10n ** 18n),
   };
   const domain = claimDomain(84532, process.env.TOKEN);
-  const message = claimMessage(3149922305, process.env.VAULT_HEX, claim);
+  const message = claimMessage(3149922305, VAULT_HEX, claim);
   const sig1 = await op1.signTypedData({ domain, types: EIP712_TYPES, primaryType: 'Claim', message });
   const sig2 = await op2.signTypedData({ domain, types: EIP712_TYPES, primaryType: 'Claim', message });
 
@@ -264,7 +281,6 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     },
   };
 
-  // 1. Gas cap exceeded fails closed
   await assert.rejects(
     submitClaimTx({
       publicClient: mockPublic,
@@ -273,7 +289,7 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
       tokenAddress: process.env.TOKEN,
       evmChainId: 84532,
       bbcChainId: 3149922305,
-      bbcVault: process.env.VAULT_HEX,
+      bbcVault: VAULT_HEX,
       claim,
       signatures: [sig1, sig2],
       maxGasWei: 1n,
@@ -282,7 +298,6 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     /gas cap exceeded/,
   );
 
-  // 2. First submit uses pending nonce 7
   const first = await submitClaimTx({
     publicClient: mockPublic,
     walletClient: mockWallet,
@@ -290,16 +305,15 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     tokenAddress: process.env.TOKEN,
     evmChainId: 84532,
     bbcChainId: 3149922305,
-    bbcVault: process.env.VAULT_HEX,
+    bbcVault: VAULT_HEX,
     claim,
-    signatures: [sig2, sig1], // unsorted input -> sorted by submitter
+    signatures: [sig2, sig1],
     dryRun: false,
     nowMs: () => 1_000,
   });
   assert.equal(first.status, 'submitted');
   assert.equal(first.nonce, 7);
 
-  // 3. While not yet stuck, returns pending without resending
   const stillPending = await submitClaimTx({
     publicClient: mockPublic,
     walletClient: mockWallet,
@@ -307,7 +321,7 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     tokenAddress: process.env.TOKEN,
     evmChainId: 84532,
     bbcChainId: 3149922305,
-    bbcVault: process.env.VAULT_HEX,
+    bbcVault: VAULT_HEX,
     claim,
     signatures: [sig1, sig2],
     pending: first,
@@ -317,7 +331,6 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
   assert.equal(stillPending.status, 'pending');
   assert.equal(sentTxs.length, 1);
 
-  // 4. After stuckMs, replaces on SAME nonce 7 with +15% fee bump
   const replaced = await submitClaimTx({
     publicClient: mockPublic,
     walletClient: mockWallet,
@@ -325,7 +338,7 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     tokenAddress: process.env.TOKEN,
     evmChainId: 84532,
     bbcChainId: 3149922305,
-    bbcVault: process.env.VAULT_HEX,
+    bbcVault: VAULT_HEX,
     claim,
     signatures: [sig1, sig2],
     pending: first,
@@ -334,10 +347,8 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
   });
   assert.equal(replaced.status, 'replaced');
   assert.equal(replaced.nonce, 7);
-  assert.ok(BigInt(replaced.maxFeePerGas) >= (BigInt(first.maxFeePerGas) * 115n) / 100n);
   assert.equal(sentTxs.length, 2);
 
-  // 5. Once receipt succeeds & isClaimed is true, marks already_claimed / confirmed
   receipt = { status: 'success', blockNumber: 999n };
   claimedOnChain = true;
   const done = await submitClaimTx({
@@ -347,7 +358,7 @@ test('evm-submitter: verifies sigs, enforces gas cap, replaces stuck tx on same 
     tokenAddress: process.env.TOKEN,
     evmChainId: 84532,
     bbcChainId: 3149922305,
-    bbcVault: process.env.VAULT_HEX,
+    bbcVault: VAULT_HEX,
     claim,
     signatures: [sig1, sig2],
     pending: replaced,

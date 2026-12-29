@@ -1,12 +1,7 @@
 // One relayer per operator, each with its own key and its own BBC node.
-// Env: BBC_RPC, BBC_CHAIN_ID (default 3149922305 = 0xBBC00001), BBC_GENESIS_ID (optional),
-//      VAULT (bech32m as the node prints it), VAULT_HEX (32 bytes, 0x...),
-//      TOKEN (0x...), EVM_CHAIN_ID (84532 Base Sepolia / 8453 Base Mainnet),
-//      OPERATOR_KEY (0x...), START_HEIGHT, PORT, HOST,
-//      EVM_RPC (comma-separated for fallback), EVM_START_BLOCK,
-//      EVM_RESCAN_BLOCKS (default 5), STATE_FILE,
-//      RELEASE_CMD (optional program, gets the 80-byte payload hex),
-//      SUBMIT_CLAIMS (default 0), DRY_RUN (default 1), MAX_GAS_WEI, PEER_URLS
+// Security hardening: HoS M-1 (range-level log buffering before signing), M-3 (encrypted V3
+// keystore support with 0600 check), M-4 (bech32m VAULT <-> VAULT_HEX verification),
+// M-5 (HTTP timeouts + status checks), L-5 (fsync state save, cached static assets, 404, bounded /status).
 import http from 'node:http';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -21,6 +16,8 @@ import {
   http as evmHttp,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { Wallet } from 'ethers';
+import { decodeBbcAddress } from './bech32m.mjs';
 import {
   WRAPPED_BBC_ABI,
   EIP712_TYPES,
@@ -30,28 +27,53 @@ import {
 } from './evm-submitter.mjs';
 
 const env = process.env;
-// A missing VAULT would drop the log filter and sign events from any contract.
-for (const k of ['BBC_RPC', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'OPERATOR_KEY', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
+for (const k of ['BBC_RPC', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
   if (!env[k]) throw new Error('missing env ' + k);
 }
+if (!env.OPERATOR_KEY && !(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE)) {
+  throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (prod) or OPERATOR_KEY (test)');
+}
+
 const LOCKED_TOPIC = Buffer.from('VaultLocked').toString('hex').padEnd(64, '0');
 const BBC_CHAIN_ID = Number(env.BBC_CHAIN_ID || 3149922305);
 const BBC_MIN_CONFIRMATIONS = Math.max(120, Number(env.BBC_MIN_CONFIRMATIONS || 120));
 const EVM_CHAIN_ID = Number(env.EVM_CHAIN_ID);
 const TOKEN_ADDR = getAddress(env.TOKEN);
 const EVM_RESCAN_BLOCKS = Math.max(0, Number(env.EVM_RESCAN_BLOCKS || 5));
+const RPC_TIMEOUT_MS = Number(env.RPC_TIMEOUT_MS || 15_000);
 
-// The node prints and accepts contract addresses only as lowercase bech32m for its own
-// network (bbc1.../tbbc1.../rbbc1...), and prints topic/data as hex without 0x.
+// M-4: Decode VAULT bech32m at startup and verify it matches VAULT_HEX.
 const vaultAddr = env.VAULT.trim().toLowerCase();
-if (!/^(bbc|tbbc|rbbc)1[02-9ac-hj-np-z]{20,}$/.test(vaultAddr)) {
-  throw new Error('VAULT must be the vault address as the node prints it (bech32m bbc1.../tbbc1.../rbbc1...)');
-}
 if (!/^0x[0-9a-fA-F]{64}$/.test(env.VAULT_HEX)) throw new Error('VAULT_HEX must be 0x + 64 hex chars');
 const VAULT_HEX = env.VAULT_HEX.toLowerCase();
+const decodedVault = decodeBbcAddress(vaultAddr);
+if (decodedVault.hex !== VAULT_HEX) {
+  throw new Error('VAULT bech32m payload does not match VAULT_HEX');
+}
+
+// M-3: Prefer encrypted V3 keystore with 0600 permission check; fallback to OPERATOR_KEY for tests.
+function checkMode0600(filePath) {
+  if (process.platform === 'win32') return;
+  const st = fs.statSync(filePath);
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error('refusing insecure permissions on ' + filePath + ' (must be 0600)');
+  }
+}
+
+function loadOperatorAccount() {
+  if (env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE) {
+    checkMode0600(env.OPERATOR_KEYSTORE_FILE);
+    checkMode0600(env.OPERATOR_KEYSTORE_PASSWORD_FILE);
+    const json = fs.readFileSync(env.OPERATOR_KEYSTORE_FILE, 'utf8');
+    const pass = fs.readFileSync(env.OPERATOR_KEYSTORE_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '');
+    const wallet = Wallet.fromEncryptedJsonSync(json, pass);
+    return privateKeyToAccount(wallet.privateKey);
+  }
+  return privateKeyToAccount(env.OPERATOR_KEY);
+}
 
 const strip0x = (s) => String(s ?? '').replace(/^0x/, '').toLowerCase();
-const account = privateKeyToAccount(env.OPERATOR_KEY);
+const account = loadOperatorAccount();
 const file = env.STATE_FILE || 'state.json';
 const defaultState = () => ({
   next: Number(env.START_HEIGHT),
@@ -64,33 +86,42 @@ const state = fs.existsSync(file)
   ? { ...defaultState(), ...JSON.parse(fs.readFileSync(file, 'utf8')) }
   : defaultState();
 
-// Write to a temp file first so a crash cannot leave half a state file.
+// L-5: Atomic write with fsync before rename to survive power loss on home PCs.
 const save = () => {
-  fs.writeFileSync(file + '.tmp', JSON.stringify(state, null, 2));
-  fs.renameSync(file + '.tmp', file);
+  const tmp = file + '.tmp';
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(state, null, 2));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
 };
 
 // Multi-RPC fallback transport for Base.
 const evmUrls = env.EVM_RPC.split(',').map((u) => u.trim()).filter(Boolean);
 const evmTransport = evmUrls.length > 1
-  ? fallback(evmUrls.map((u) => evmHttp(u, { timeout: 15_000 })))
-  : evmHttp(evmUrls[0], { timeout: 15_000 });
+  ? fallback(evmUrls.map((u) => evmHttp(u, { timeout: RPC_TIMEOUT_MS })))
+  : evmHttp(evmUrls[0], { timeout: RPC_TIMEOUT_MS });
 const evm = createPublicClient({ transport: evmTransport });
 const evmWallet = createWalletClient({ account, transport: evmTransport });
 const run = promisify(execFile);
 
+// M-5: Enforce HTTP status check and AbortSignal.timeout on every BBC RPC call.
 async function rpc(method, params = {}) {
   const res = await fetch(env.BBC_RPC, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
   });
+  if (res.ok === false) throw new Error('BBC RPC HTTP ' + res.status);
   const body = await res.json();
   if (body.error) throw new Error(body.error.message);
   return body.result;
 }
 
-// Event integers are little-endian.
 const le = (b) => BigInt('0x' + (Buffer.from(b).reverse().toString('hex') || '0'));
 
 export function computeClaimId(bbcTxId, bbcEventIndex) {
@@ -119,11 +150,9 @@ export function computeBurnId(burnNonce) {
 
 async function sign(log) {
   const d = Buffer.from(strip0x(log.data), 'hex');
-  // Check the source ourselves instead of relying on the node's filter.
   if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
   if (strip0x(log.topic) !== LOCKED_TOPIC || d.length !== 76) return;
 
-  // Replay protection requires exact BBC txid (32 bytes) and event index (u32).
   const rawTxId = strip0x(log.txid);
   if (!/^[0-9a-f]{64}$/.test(rawTxId)) {
     throw new Error('bbc_getLogs: VaultLocked log missing valid 32-byte txid');
@@ -139,7 +168,6 @@ async function sign(log) {
   const amount = le(d.subarray(60, 76));
   const claimId = computeClaimId(bbcTxId, bbcEventIndex);
 
-  // Idempotent: do not re-sign an already-recorded claimId.
   if (state.claims[claimId]) return;
 
   const claim = {
@@ -172,7 +200,6 @@ async function poll() {
   if (env.BBC_GENESIS_ID && strip0x(info.genesis_id) !== strip0x(env.BBC_GENESIS_ID)) {
     throw new Error('BBC_RPC genesis_id mismatch');
   }
-  // Never sign without the reorg guard unless explicitly opted in for beta mainnet.
   if (!info.finality?.reorg_guard_enforced && env.ALLOW_WITHOUT_REORG_GUARD !== '1') {
     return console.warn('reorg guard off, waiting');
   }
@@ -183,6 +210,9 @@ async function poll() {
   const safe = info.best_height - requiredConfs;
   while (state.next <= safe) {
     const to = Math.min(state.next + 999, safe);
+    // M-1: Buffer ALL pages for [state.next, to] before signing/committing any claim.
+    // If a later page reports unavailable_blocks, zero signatures from earlier pages leak.
+    const rangeLogs = [];
     let cursor;
     do {
       const page = await rpc('bbc_getLogs', {
@@ -191,24 +221,21 @@ async function poll() {
         contract: vaultAddr,
         ...(cursor && { cursor }),
       });
-      // Fail closed: if the node cannot serve some blocks' logs, those locks are missing,
-      // not absent. Do not sign or advance the cursor past them; retry the range later.
       if (!page || !Array.isArray(page.items)) throw new Error('bbc_getLogs: malformed page');
       const missing = page.unavailable_blocks ?? page.unavailable_heights;
       if (missing !== undefined && (!Array.isArray(missing) || missing.length)) {
         throw new Error('node is missing logs (unavailable_blocks); not advancing, use an archive node');
       }
-      for (const log of page.items) await sign(log);
+      rangeLogs.push(...page.items);
       cursor = page.next_cursor;
     } while (cursor);
+
+    for (const log of rangeLogs) await sign(log);
     state.next = to + 1;
     save();
   }
 }
 
-/**
- * Fetches Burned logs with adaptive chunk halving on RPC range/result-limit errors.
- */
 async function fetchBurnLogsChunked(client, fromBlock, toBlock, initialStep = 500) {
   let step = initialStep;
   let cur = fromBlock;
@@ -233,17 +260,14 @@ async function fetchBurnLogsChunked(client, fromBlock, toBlock, initialStep = 50
   return all;
 }
 
-// Burns on Base become 80-byte BBC vault release payloads: burn_id[32] | bbc_to[32] | amount u128 LE.
 async function pollBurns(client = evm) {
   if ((await client.getChainId()) !== EVM_CHAIN_ID) {
     throw new Error('EVM_RPC is on the wrong chain');
   }
-  // Use L1-finalized block tag on Base so sequencer/L2 reorgs cannot reverse a burn.
   const { number } = await client.getBlock({ blockTag: 'finalized' });
   const finalizedHeight = Number(number);
   if (finalizedHeight < state.evmNext) return;
 
-  // Small overlap window guarantees no missed logs across RPC lag; writes are idempotent by burnId.
   const scanFrom = Math.max(Number(env.EVM_START_BLOCK), state.evmNext - EVM_RESCAN_BLOCKS);
   const logs = await fetchBurnLogsChunked(client, scanFrom, finalizedHeight, 500);
 
@@ -254,7 +278,7 @@ async function pollBurns(client = evm) {
       throw new Error('Burned event burnId mismatch for nonce ' + args.burnNonce);
     }
     const key = expectedId.toLowerCase();
-    if (state.releases[key]) continue; // idempotent
+    if (state.releases[key]) continue;
 
     const le16 = Buffer.from(args.amount.toString(16).padStart(32, '0'), 'hex').reverse().toString('hex');
     state.releases[key] = {
@@ -274,11 +298,9 @@ async function pollBurns(client = evm) {
   save();
 }
 
-// The vault refuses a second release of the same burn, so retrying is safe.
 async function submit() {
   if (!env.RELEASE_CMD) return;
   for (const r of Object.values(state.releases).filter((x) => !x.submitted)) {
-    // One failing release must not block the ones behind it.
     r.attempts = (r.attempts || 0) + 1;
     try {
       await run(env.RELEASE_CMD, [r.payload], { timeout: 120_000 });
@@ -293,7 +315,6 @@ async function submit() {
   }
 }
 
-// Optional: collect peer signatures and submit claims on Base (disabled by default).
 async function submitClaims(client = evm, wallet = evmWallet) {
   if (env.SUBMIT_CLAIMS !== '1') return;
   const peerUrls = (env.PEER_URLS || '').split(',').map((u) => u.trim()).filter(Boolean);
@@ -307,7 +328,9 @@ async function submitClaims(client = evm, wallet = evmWallet) {
     const sigs = [claim.signature];
     for (const url of peerUrls) {
       try {
-        const r = await fetch(url.replace(/\/$/, '') + '/claims/' + claim.to);
+        const r = await fetch(url.replace(/\/$/, '') + '/claims/' + claim.to, {
+          signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+        });
         if (!r.ok) continue;
         const list = await r.json();
         const match = Array.isArray(list)
@@ -346,19 +369,28 @@ export { poll, pollBurns, submit, submitClaims, sign, state };
 
 const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  // Users fetch their signatures here, then call claim() themselves (or via signature board).
+  // L-5: Cache static assets in memory at startup.
+  const cachedHtml = fs.readFileSync(new URL('../web/index.html', import.meta.url));
+  const cachedEthers = fs.readFileSync(new URL('./node_modules/ethers/dist/ethers.umd.min.js', import.meta.url));
+
   http.createServer((req, res) => {
-    res.setHeader('x-frame-options', 'DENY'); // no clickjacking of the wallet buttons
+    res.setHeader('x-frame-options', 'DENY');
     res.setHeader('x-content-type-options', 'nosniff');
-    if (req.url === '/ethers.js') {
-      res.writeHead(200, { 'content-type': 'text/javascript' });
-      return res.end(fs.readFileSync(new URL('./node_modules/ethers/dist/ethers.umd.min.js', import.meta.url)));
+    const urlPath = (req.url || '/').split('?')[0];
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'method not allowed' }));
     }
-    if (req.url === '/' || req.url === '/index.html') {
+    if (urlPath === '/ethers.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      return res.end(cachedEthers);
+    }
+    if (urlPath === '/' || urlPath === '/index.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      return res.end(fs.readFileSync(new URL('../web/index.html', import.meta.url)));
+      return res.end(cachedHtml);
     }
-    if (req.url === '/status') {
+    if (urlPath === '/status') {
+      const allReleases = Object.values(state.releases);
       res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
       return res.end(JSON.stringify({
         token: TOKEN_ADDR,
@@ -368,16 +400,24 @@ if (isMain) {
         bbcChainId: BBC_CHAIN_ID,
         scannedBbc: state.next,
         scannedEvm: state.evmNext,
-        releases: Object.values(state.releases),
+        totalReleases: allReleases.length,
+        recentReleases: allReleases.slice(-50),
       }));
     }
-    const who = req.url.split('/claims/')[1]?.toLowerCase();
-    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-    res.end(JSON.stringify(Object.values(state.claims).filter((c) => c.to.toLowerCase() === who)));
-  }).listen(Number(env.PORT || 8787), env.HOST || '127.0.0.1'); // local only unless HOST is set
+    if (urlPath.startsWith('/claims/')) {
+      const who = urlPath.slice('/claims/'.length).toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(who)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'invalid evm address' }));
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+      return res.end(JSON.stringify(Object.values(state.claims).filter((c) => c.to.toLowerCase() === who)));
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  }).listen(Number(env.PORT || 8787), env.HOST || '127.0.0.1');
 
   for (;;) {
-    // Each job fails on its own, so one outage does not stall the others.
     for (const job of [poll, pollBurns, submit, submitClaims]) {
       await job().catch((e) => console.error(job.name, e.message));
     }
