@@ -127,7 +127,6 @@ eval "$PARSED"
 export BBC_VAULT_HEX BBC_CHAIN_ID BBC_GENESIS_ID OP1 OP2 OP3
 export THRESHOLD=2
 export DEPLOY_TIMELOCK=true
-export TIMELOCK_DELAY="${TIMELOCK_DELAY:-60}"
 # BR2-3: require private regular files before unlocking the deployer.
 python3 - "$DEPLOYER_KEYSTORE" "$DEPLOYER_PASSWORD_FILE" <<'EOF' || exit 2
 import json, os, stat, sys
@@ -147,9 +146,20 @@ for i, p in enumerate(sys.argv[1:]):
         except (OSError, ValueError):
             sys.exit("deployer keystore must be an encrypted keystore")
 EOF
+# BR2-4: no implicit admin or guardian, and no zero-delay timelock.
+export TIMELOCK_DELAY="${TIMELOCK_DELAY-60}"
+python3 - <<'EOF' || exit 2
+import os, re, sys
+delay = os.environ.get("TIMELOCK_DELAY", "")
+if not re.fullmatch(r"[1-9][0-9]{0,9}", delay):
+    sys.exit("TIMELOCK_DELAY must be a positive integer number of seconds")
+for name in ("ADMIN", "GUARDIAN"):
+    value = os.environ.get(name, "")
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", value) or int(value, 16) == 0:
+        sys.exit(name + " must be set explicitly to a non-zero EVM address")
+EOF
 DEPLOYER="$(cast wallet address --keystore "$DEPLOYER_KEYSTORE" --password-file "$DEPLOYER_PASSWORD_FILE")"
-export ADMIN="${ADMIN:-$DEPLOYER}"
-export GUARDIAN="${GUARDIAN:-$DEPLOYER}"
+export ADMIN GUARDIAN
 
 BAL="$(cast balance "$DEPLOYER" --rpc-url "$RPC")"
 echo "deployer $DEPLOYER balance $BAL wei on Base Sepolia"
