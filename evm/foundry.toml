@@ -7,3 +7,4 @@ solc = "0.8.30"
 optimizer = true
 optimizer_runs = 200
 # Pins: solc 0.8.30, OpenZeppelin contracts v5.7.0 (vendored in lib/).
+evm_version = "cancun"
