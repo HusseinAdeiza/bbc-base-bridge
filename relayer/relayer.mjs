@@ -477,6 +477,23 @@ async function submitClaims(client = evm, wallet = evmWallet) {
 
 export { poll, pollBurns, submit, submitClaims, sign, state };
 
+// Legacy relayer endpoints: /status is same-origin only. /claims may be read cross-origin
+// only by these exact origins. Never send wildcard CORS or allow credentials.
+const LEGACY_CORS_ORIGINS = new Set(['https://bridge.blazarforce.net', 'https://nft.blazarforce.net']);
+const LEGACY_DEV_CORS = env.RELAYER_DEV_CORS === '1' && EVM_CHAIN_ID !== 8453 && BBC_CHAIN_ID !== 3149922305;
+
+export function legacyCorsHeaders(urlPath, origin, devCors = LEGACY_DEV_CORS) {
+  const headers = { 'content-type': 'application/json', vary: 'Origin' };
+  if (!urlPath.startsWith('/claims/') || typeof origin !== 'string') return headers;
+  let allowed = LEGACY_CORS_ORIGINS.has(origin);
+  if (!allowed && devCors) {
+    const m = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::([1-9][0-9]{0,4}))?$/.exec(origin);
+    allowed = Boolean(m && (!m[1] || Number(m[1]) <= 65535));
+  }
+  if (allowed) headers['access-control-allow-origin'] = origin;
+  return headers;
+}
+
 const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
 if (isMain) {
   // L-5: Cache static assets in memory at startup.
@@ -501,7 +518,7 @@ if (isMain) {
     }
     if (urlPath === '/status') {
       const allReleases = Object.values(state.releases);
-      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+      res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
       return res.end(JSON.stringify({
         token: TOKEN_ADDR,
         vault: vaultAddr,
@@ -517,10 +534,10 @@ if (isMain) {
     if (urlPath.startsWith('/claims/')) {
       const who = urlPath.slice('/claims/'.length).toLowerCase();
       if (!/^0x[0-9a-f]{40}$/.test(who)) {
-        res.writeHead(400, { 'content-type': 'application/json' });
+        res.writeHead(400, legacyCorsHeaders(urlPath, req.headers.origin));
         return res.end(JSON.stringify({ error: 'invalid evm address' }));
       }
-      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+      res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
       return res.end(JSON.stringify(Object.values(state.claims).filter((c) => c.to.toLowerCase() === who)));
     }
     res.writeHead(404, { 'content-type': 'application/json' });
