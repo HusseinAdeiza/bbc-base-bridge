@@ -179,3 +179,70 @@ test('BR2-1: deploy uses only validated params and stops when parsing fails', as
   f.params.vault_hex = '0x' + '00'.repeat(32);
   refused(await f.deploy(stale));
 });
+
+test('BR2-2: deploy validates genesis against the regtest node and enforces e2e conditions', async (t) => {
+  const f = await fixture(t);
+  const mainnet = '738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd';
+  for (const g of ['abc', '0x' + '0'.repeat(64), 123, [GENESIS], mainnet, 'ef'.repeat(32)]) {
+    f.params.genesis_id = g;
+    refused(await f.deploy());
+  }
+  f.params.genesis_id = '0x' + GENESIS.toUpperCase();
+  const ok = await f.deploy();
+  assert.equal(ok.status, 0, ok.out);
+
+  f.params.genesis = 'ef'.repeat(32);
+  refused(await f.deploy(), /conflicting params/);
+  delete f.params.genesis;
+  f.params.chain_id = 3149922305;
+  refused(await f.deploy(), /conflicting params/);
+  delete f.params.chain_id;
+
+  f.chain.genesis_id = 'ef'.repeat(32);
+  refused(await f.deploy(), /genesis does not match/);
+  f.chain.genesis_id = GENESIS;
+  f.chain.chain_id = 3149922305;
+  refused(await f.deploy(), /not regtest/);
+  f.chain.chain_id = 3149922307;
+  f.chain.network = 'mainnet';
+  refused(await f.deploy(), /not regtest/);
+  f.chain.network = 'regtest';
+  f.bbcFail = true;
+  refused(await f.deploy(), /cannot read BBC/);
+  f.bbcFail = false;
+
+  for (const env of [
+    { SUBMIT_CLAIMS: undefined }, { SUBMIT_CLAIMS: '1' }, { SUBMIT_CLAIMS: '' },
+    { RELEASE_CMD: '/bin/false' }, { RELEASE_CMD: '' }, { ENABLE_RELEASE_CMD: '1' },
+  ]) {
+    refused(await f.deploy(env), /SUBMIT_CLAIMS|RELEASE_CMD/);
+    const b = await f.burn(env);
+    assert.notEqual(b.status, 0, b.out);
+    assert.match(b.out, /SUBMIT_CLAIMS|RELEASE_CMD/);
+  }
+});
+
+test('BR2-2: burn checks deployment, token, genesis and amount; runbook uses only the wrapper', async (t) => {
+  const f = await fixture(t);
+  const ok = await f.burn();
+  assert.equal(ok.status, 0, ok.out);
+  for (const amount of ['0', '-1', '1.5', '0x10', String(100n * 10n ** 18n + 1n)]) {
+    assert.notEqual((await f.burn({}, amount)).status, 0);
+  }
+  assert.notEqual((await f.burn({}, '1000', [], { evm_chain_id: 8453 })).status, 0);
+  assert.notEqual((await f.burn({}, '1000', [], { bbc_chain_id: 3149922305 })).status, 0);
+  assert.notEqual((await f.burn({}, '1000', [], { bbc_genesis_id: 'ef'.repeat(32) })).status, 0);
+  f.tokenChain = 3149922305;
+  assert.match((await f.burn()).out, /bbcChainId mismatch/);
+  f.tokenChain = 3149922307;
+  f.tokenVault = '0x' + '99'.repeat(32);
+  assert.match((await f.burn()).out, /bbcVault mismatch/);
+  f.tokenVault = VAULT;
+  f.evmChain = 8453;
+  assert.notEqual((await f.burn()).status, 0);
+  assert.equal(f.sent, 0);
+
+  const runbook = fs.readFileSync(path.join(root, 'docs/BASE-SEPOLIA-E2E.md'), 'utf8');
+  assert.doesNotMatch(runbook, /forge\s+script/);
+  assert.match(runbook, /e2e\/deploy-sepolia\.sh --broadcast/);
+});

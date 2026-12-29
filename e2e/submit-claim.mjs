@@ -11,6 +11,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { assertE2eConditions, checkRegtestDeployment } from './common.mjs';
+
+assertE2eConditions();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, '../relayer/package.json'));
@@ -107,9 +110,10 @@ const abi = [
   'function balanceOf(address) view returns (uint256)',
   'function isClaimed(bytes32,uint32) view returns (bool)',
   'function bbcChainId() view returns (uint32)',
+  'function bbcVault() view returns (bytes32)',
 ];
 const token = new Contract(deploy.token, abi, wallet);
-if (Number(await token.bbcChainId()) !== 3149922307) throw new Error('deployed bbcChainId mismatch');
+await checkRegtestDeployment({ deploy, provider, token });
 const before = await token.balanceOf(message.to);
 const tx = await token.claim(message.bbcTxId, message.bbcEventIndex, message.lockNonce, message.to, message.amount, sigs);
 const rc = await tx.wait();
