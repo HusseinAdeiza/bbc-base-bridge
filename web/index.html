@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BBC Bridge (testnet)</title>
+<title>BBC Bridge</title>
 <style>
 :root{color-scheme:light;--bg:#eef0f4;--card:#fff;--fg:#161b26;--line:#aab2c0;--accent:#2946b8}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121722;--card:#1c2333;--fg:#e6e9f2;--line:#4a556d;--accent:#8ea4ff}}
@@ -11,7 +11,7 @@ input,button{font:inherit;color:var(--fg);background:var(--card);border:1px soli
 input{width:100%;margin:.25rem 0}button{border-color:var(--accent);margin:.25rem 0}
 code,li{overflow-wrap:anywhere}#msg{min-height:1.5em;font-weight:600}
 </style></head><body>
-<h1>BBC Bridge</h1><p>Beta · AI security-reviewed, not yet independently audited. Test network only.</p>
+<h1>BBC Bridge</h1><p>Beta · AI security-reviewed, not yet independently audited.</p>
 <p id="msg" role="status"></p>
 <button id="connect">Connect wallet</button> <span id="who"></span>
 <section><h2>1. Lock BBC</h2>
@@ -21,7 +21,7 @@ code,li{overflow-wrap:anywhere}#msg{min-height:1.5em;font-weight:600}
 <label>Other relayer / signature board URLs, comma separated<input id="relayers" placeholder="http://localhost:8788"></label>
 <button id="refresh">Check my claims</button><ul id="claims"></ul></section>
 <section><h2>3. Send back to BBC</h2><p>Balance: <span id="bal">–</span> wBBC</p>
-<label>Your BBC address as 32-byte hex<input id="to" placeholder="0x…64 characters"></label>
+<label>Your BBC address (bech32m bbc1… / tbbc1… / rbbc1…)<input id="to" placeholder="bbc1…"></label>
 <label>Amount<input id="amount" inputmode="decimal"></label>
 <button id="burn">Burn wBBC</button></section>
 <script src="/ethers.js"></script>
@@ -45,6 +45,20 @@ const EIP712_TYPES={Claim:[
  {name:'to',type:'address'},
  {name:'amount',type:'uint256'}
 ]};
+const B32='qpzry9x8gf2tvdw0s3jn54khce6mua7l',GEN=[0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+function decodeBbcAddr(s){
+ const lower=s.trim().toLowerCase();
+ if(lower.length>90)throw Error('BBC address too long.');
+ const pos=lower.lastIndexOf('1');if(pos<1||pos+7>lower.length)throw Error('Enter a valid bech32m BBC address (bbc1…/tbbc1…/rbbc1…).');
+ const hrp=lower.slice(0,pos);if(!['bbc','tbbc','rbbc'].includes(hrp))throw Error('Unsupported BBC network prefix.');
+ const data=[];for(let i=pos+1;i<lower.length;i++){const v=B32.indexOf(lower[i]);if(v<0)throw Error('Invalid bech32m character.');data.push(v)}
+ const exp=[];for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)>>>5);exp.push(0);for(let i=0;i<hrp.length;i++)exp.push(hrp.charCodeAt(i)&31);
+ let chk=1;for(const v of exp.concat(data)){const b=chk>>>25;chk=((chk&0x1ffffff)<<5)^v;for(let i=0;i<5;i++)if((b>>>i)&1)chk^=GEN[i]}
+ if((chk>>>0)!==0x2bc830a3)throw Error('Invalid BBC address checksum.');
+ let acc=0,bits=0,out=[];for(const v of data.slice(0,-6)){acc=(acc<<5)|v;bits+=5;while(bits>=8){bits-=8;out.push((acc>>>bits)&255)}}
+ if(bits>=5||((acc<<(8-bits))&255)!==0||out.length!==33||out[0]!==0)throw Error('Invalid BBC address payload.');
+ return '0x'+out.slice(1).map(x=>x.toString(16).padStart(2,'0')).join('');
+}
 let cfg,token,me;
 const say=t=>$('msg').textContent=t;
 const guard=fn=>async e=>{e.target.disabled=true;try{await fn()}catch(err){say(err.shortMessage||err.message)}e.target.disabled=false};
@@ -66,19 +80,10 @@ $('refresh').onclick=guard(async()=>{
  const urls=['', ...$('relayers').value.split(',').map(s=>s.trim().replace(/\/$/,'')).filter(Boolean)];
  const found=(await Promise.all(urls.map(u=>fetch(u+'/claims/'+me).then(r=>r.json()).catch(()=>[])))).flat();
  const domain={name:'WrappedBBC',version:'1',chainId:cfg.chainId,verifyingContract:cfg.token};
- // Group only claims that agree on every field, one verified EIP-712 signature per active operator.
  const groups=new Map();
  for(const c of found){
   try{
-   const msg={
-    bbcChainId:cfg.bbcChainId,
-    bbcVault:cfg.vaultHex,
-    bbcTxId:c.bbcTxId,
-    bbcEventIndex:Number(c.bbcEventIndex),
-    lockNonce:BigInt(c.lockNonce),
-    to:c.to,
-    amount:BigInt(c.amount)
-   };
+   const msg={bbcChainId:cfg.bbcChainId,bbcVault:cfg.vaultHex,bbcTxId:c.bbcTxId,bbcEventIndex:Number(c.bbcEventIndex),lockNonce:BigInt(c.lockNonce),to:c.to,amount:BigInt(c.amount)};
    const recovered=ethers.verifyTypedData(domain,EIP712_TYPES,msg,c.signature);
    if(c.to.toLowerCase()!==me.toLowerCase()||recovered.toLowerCase()!==c.signer.toLowerCase()||!await token.isOperator(recovered))continue;
   }catch{continue}
@@ -95,7 +100,7 @@ $('refresh').onclick=guard(async()=>{
   else if(sigs.size>=needed){
    const b=document.createElement('button');b.textContent='Claim';
    b.onclick=guard(async()=>{
-    const sorted=[...sigs].sort((a,b)=>a[0]<b[0]?-1:1).map(x=>x[1]);
+    const sorted=[...sigs].sort((a,b)=>a[0]<b[0]?-1:1).slice(0,needed).map(x=>x[1]);
     say('Confirm in your wallet…');
     await (await token.claim(c.bbcTxId,Number(c.bbcEventIndex),BigInt(c.lockNonce),c.to,BigInt(c.amount),sorted)).wait();
     li.textContent=`Lock #${c.lockNonce} claimed.`;await balance();say('Assets claimed.');
@@ -108,8 +113,9 @@ $('refresh').onclick=guard(async()=>{
 });
 $('burn').onclick=guard(async()=>{
  need();
- const to=$('to').value.trim();
- if(!ethers.isHexString(to,32))throw Error('Enter the BBC address as 0x plus 64 hex characters.');
+ const raw=$('to').value.trim();
+ const to=raw.startsWith('0x')?(ethers.isHexString(raw,32)?raw.toLowerCase():(()=>{throw Error('Invalid 32-byte hex BBC address.')})()):decodeBbcAddr(raw);
+ if(to===cfg.vaultHex.toLowerCase())throw Error('Cannot burn to the bridge vault address.');
  const amt=ethers.parseEther($('amount').value.trim());
  say('Confirm in your wallet…');
  await (await token.burnToBBC(to,amt)).wait();await balance();
