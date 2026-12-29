@@ -161,6 +161,7 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
         bbcVault = bbcVault_;
         threshold = initialThreshold;
 
+        // forge-lint: disable-start(require-revert-in-loop)
         for (uint256 i; i < initialOperators.length; i++) {
             address op = initialOperators[i];
             if (op == address(0)) revert ZeroAddress();
@@ -168,6 +169,7 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
             isOperator[op] = true;
             emit OperatorAdded(op);
         }
+        // forge-lint: disable-end(require-revert-in-loop)
         operatorCount = initialOperators.length;
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
@@ -244,12 +246,14 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
 
         bytes32 digest = claimDigest(bbcTxId, bbcEventIndex, lockNonce, to, amount);
         address lastSigner = address(0);
+        // forge-lint: disable-start(require-revert-in-loop)
         for (uint256 i; i < sigLen; i++) {
             address signer = ECDSA.recover(digest, sigs[i]);
             if (signer <= lastSigner) revert UnorderedOrDuplicateSigner(signer);
             if (!isOperator[signer]) revert InvalidSigner(signer);
             lastSigner = signer;
         }
+        // forge-lint: disable-end(require-revert-in-loop)
 
         // Effects before mint
         claimed[claimId] = true;
@@ -303,10 +307,11 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     function removeOperator(address op) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (!isOperator[op]) revert OperatorNotActive(op);
         if (operatorCount - 1 < threshold) revert InvalidThreshold();
+        // forge-lint: disable-next-line(missing-events-access-control) -- OperatorRemoved/OperatorAdded emitted on the next line
         isOperator[op] = false;
+        emit OperatorRemoved(op);
         revokedOperator[op] = true;
         operatorCount -= 1;
-        emit OperatorRemoved(op);
     }
 
     /// @notice Atomically replaces `oldOp` (permanently revoked) with `newOp`.
@@ -316,11 +321,11 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
         if (isOperator[newOp]) revert OperatorAlreadyActive(newOp);
         if (revokedOperator[newOp]) revert OperatorPermanentlyRevoked(newOp);
 
+        // forge-lint: disable-next-line(missing-events-access-control) -- OperatorRemoved/OperatorAdded emitted on the next line
         isOperator[oldOp] = false;
+        emit OperatorRemoved(oldOp);
         revokedOperator[oldOp] = true;
         isOperator[newOp] = true;
-
-        emit OperatorRemoved(oldOp);
         emit OperatorAdded(newOp);
     }
 
@@ -343,8 +348,9 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
         if (isOperator[op]) revert OperatorAlreadyActive(op);
         if (revokedOperator[op]) revert OperatorPermanentlyRevoked(op);
         if (operatorCount >= MAX_OPERATORS) revert TooManyOperators();
+        // forge-lint: disable-next-line(missing-events-access-control) -- OperatorRemoved/OperatorAdded emitted on the next line
         isOperator[op] = true;
-        operatorCount += 1;
         emit OperatorAdded(op);
+        operatorCount += 1;
     }
 }
