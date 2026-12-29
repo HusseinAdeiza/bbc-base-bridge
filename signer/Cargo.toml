@@ -1,0 +1,19 @@
+[package]
+name = "bbc-bridge-signer"
+description = "Operator CLI: signs and sends BBC bridge vault calls (release / pause / unpause) with an encrypted BBCKEYS1 keystore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-sdk = { path = "../../blazar-bot-chain/crates/bbc-sdk" }
+bbc-types = { path = "../../blazar-bot-chain/crates/bbc-types" }
+bbc-crypto = { path = "../../blazar-bot-chain/crates/bbc-crypto", features = ["signing", "keystore"] }
+serde_json = "1"
+hex = "0.4"
+zeroize = "1"
+
+[lints]
+workspace = true
