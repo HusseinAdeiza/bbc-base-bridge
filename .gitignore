@@ -6,3 +6,6 @@ state*.json
 out/
 cache/
 broadcast/
+
+relayer/node_modules/
+relayer/state.json*

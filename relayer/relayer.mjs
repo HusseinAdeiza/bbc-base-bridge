@@ -15,6 +15,16 @@ for (const k of ['BBC_RPC', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'OPER
   if (!env[k]) throw new Error('missing env ' + k);
 }
 const LOCKED_TOPIC = Buffer.from('VaultLocked').toString('hex').padEnd(64, '0');
+
+// The node prints and accepts contract addresses only as lowercase bech32m for its own
+// network (bbc1.../tbbc1.../rbbc1...), and prints topic/data as hex without 0x.
+// Normalise VAULT once so the filter and the log.contract check compare equal.
+const vaultAddr = env.VAULT.trim().toLowerCase();
+if (!/^(bbc|tbbc|rbbc)1[02-9ac-hj-np-z]{20,}$/.test(vaultAddr)) {
+  throw new Error('VAULT must be the vault address as the node prints it (bech32m bbc1.../tbbc1.../rbbc1...)');
+}
+if (!/^0x[0-9a-fA-F]{64}$/.test(env.VAULT_HEX)) throw new Error('VAULT_HEX must be 0x + 64 hex chars');
+const strip0x = (s) => String(s ?? '').replace(/^0x/, '').toLowerCase();
 const account = privateKeyToAccount(env.OPERATOR_KEY);
 const file = env.STATE_FILE || 'state.json';
 const state = fs.existsSync(file)
@@ -46,7 +56,8 @@ const le = (b) => BigInt('0x' + (Buffer.from(b).reverse().toString('hex') || '0'
 async function sign(log) {
   const d = Buffer.from(log.data.replace(/^0x/, ''), 'hex');
   // Check the source ourselves instead of relying on the node's filter.
-  if (log.contract !== env.VAULT || log.topic.replace(/^0x/, '') !== LOCKED_TOPIC || d.length !== 76) return;
+  if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
+  if (strip0x(log.topic) !== LOCKED_TOPIC || d.length !== 76) return;
   const nonce = le(d.subarray(0, 8));
   const to = getAddress('0x' + d.subarray(40, 60).toString('hex'));
   const amount = le(d.subarray(60, 76));
@@ -68,9 +79,16 @@ async function poll() {
     let cursor;
     do {
       const page = await rpc('bbc_getLogs', {
-        from_height: state.next, to_height: to, contract: env.VAULT, ...(cursor && { cursor }),
+        from_height: state.next, to_height: to, contract: vaultAddr, ...(cursor && { cursor }),
       });
-      if (page.unavailable_heights?.length) throw new Error('node is missing logs; use an archive node');
+      // Fail closed: if the node cannot serve some blocks' logs, those locks are missing,
+      // not absent. Do not sign or advance the cursor past them; retry the range later.
+      // The node names this field `unavailable_blocks` (omitted when empty).
+      if (!page || !Array.isArray(page.items)) throw new Error('bbc_getLogs: malformed page');
+      const missing = page.unavailable_blocks ?? page.unavailable_heights;
+      if (missing !== undefined && (!Array.isArray(missing) || missing.length)) {
+        throw new Error('node is missing logs (unavailable_blocks); not advancing, use an archive node');
+      }
       for (const log of page.items) await sign(log);
       cursor = page.next_cursor;
     } while (cursor);
@@ -119,6 +137,10 @@ async function submit() {
   }
 }
 
+export { poll, pollBurns, submit, sign, state };
+
+const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
+if (isMain) {
 // Users fetch their signatures here, then call claim() themselves.
 http.createServer((req, res) => {
   res.setHeader('x-frame-options', 'DENY'); // no clickjacking of the wallet buttons
@@ -134,7 +156,7 @@ http.createServer((req, res) => {
   if (req.url === '/status') {
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
     return res.end(JSON.stringify({
-      token: env.TOKEN, vault: env.VAULT, vaultHex: env.VAULT_HEX, chainId: Number(env.EVM_CHAIN_ID),
+      token: env.TOKEN, vault: vaultAddr, vaultHex: env.VAULT_HEX, chainId: Number(env.EVM_CHAIN_ID),
       scannedBbc: state.next, releases: Object.values(state.releases),
     }));
   }
@@ -147,4 +169,5 @@ for (;;) {
   // Each job fails on its own, so one outage does not stall the others.
   for (const job of [poll, pollBurns, submit]) await job().catch((e) => console.error(job.name, e.message));
   await new Promise((r) => setTimeout(r, 30_000));
+}
 }
