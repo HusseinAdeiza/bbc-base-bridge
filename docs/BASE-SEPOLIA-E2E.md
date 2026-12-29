@@ -86,6 +86,16 @@ The wrapper records the token address, chain id 84532, deploy block, admin and t
 
 ---
 
+
+### Browser access to the relayers
+
+The legacy relayer endpoints never send wildcard CORS. `/status` only allows same-origin browser
+reads. `/claims/:addr` allows `https://bridge.blazarforce.net` and `https://nft.blazarforce.net`,
+without credentials. For the local regtest UI, start each relayer with `RELAYER_DEV_CORS=1` so the
+web page served by one relayer on `http://localhost:<port>` or `http://127.0.0.1:<port>` can read
+claims from the other local relayers. This flag has no effect on Base mainnet or BBC mainnet.
+Server-side clients, including `e2e/submit-claim.mjs`, do not need CORS.
+
 ## 3. End-to-End Steps
 
 1. **Lock -> Claim (BBC regtest -> Base Sepolia), `SUBMIT_CLAIMS=0`:**
