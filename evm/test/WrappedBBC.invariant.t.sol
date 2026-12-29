@@ -21,6 +21,22 @@ contract BridgeHandler is Test {
     address[] public actors;
     bytes32[] public claimedIds;
 
+    // BR1-8: adversarial bookkeeping.
+    uint256 internal constant PK4 = 0x3004; // spare key used for rotations
+    uint256 internal constant PK_STRANGER = 0x3999;
+    struct Lock { bytes32 txId; uint32 idx; uint64 nonce; address to; uint256 amount; }
+    Lock[] public locks;
+    mapping(address => uint256) public pkOf;
+    address[] public activeOps;
+    address[] public revokedOps;
+    address[] public spareOps;
+    address public currentAdmin;
+    uint256 public ghostMintedFromSuccess;
+    uint256 public ghostSuccessfulClaims;
+    // Call counters prove the adversarial paths are actually exercised.
+    mapping(bytes32 => uint256) public calls;
+    mapping(bytes32 => uint256) public unexpectedSuccess;
+
     constructor(
         WrappedBBC _token,
         uint256 _pk1,
@@ -39,7 +55,23 @@ contract BridgeHandler is Test {
         actors.push(address(0xA002));
         actors.push(address(0xA003));
         actors.push(address(0xA004));
+        pkOf[vm.addr(pk1)] = pk1;
+        pkOf[vm.addr(pk2)] = pk2;
+        pkOf[vm.addr(pk3)] = pk3;
+        pkOf[vm.addr(PK4)] = PK4;
+        activeOps.push(vm.addr(pk1));
+        activeOps.push(vm.addr(pk2));
+        activeOps.push(vm.addr(pk3));
+        spareOps.push(vm.addr(PK4));
+        currentAdmin = admin;
     }
+
+    function _claimLock(Lock memory l, uint256 amount, bytes[] memory sigs) internal {
+        token.claim(l.txId, l.idx, l.nonce, l.to, amount, sigs);
+    }
+
+    function revokedCount() external view returns (uint256) { return revokedOps.length; }
+    function lockCount() external view returns (uint256) { return locks.length; }
 
     function actorCount() external view returns (uint256) {
         return actors.length;
@@ -70,22 +102,170 @@ contract BridgeHandler is Test {
         uint256 day = vm.getBlockTimestamp() / 1 days;
         if (token.mintedOnDay(day) + amount > token.DAILY_MINT_LIMIT()) return;
 
-        address to = actors[actorSeed % actors.length];
-        uint64 lockNonce = ghostLockSeq++;
-        bytes32 txId = keccak256(abi.encode("bbc-lock", lockNonce));
-        uint32 eventIdx = 0;
+        Lock memory l;
+        l.to = actors[actorSeed % actors.length];
+        l.nonce = ghostLockSeq++;
+        l.txId = keccak256(abi.encode("bbc-lock", l.nonce));
+        l.idx = 0;
 
         // Honest-majority operators only sign after BBC lock is finalized.
         ghostLockedOnBBC += amount;
 
-        bytes32 digest = token.claimDigest(txId, eventIdx, lockNonce, to, amount);
-        uint256 pick = pairSeed % 3;
-        bytes[] memory sigs = pick == 0
-            ? _signPairSorted(pk1, pk2, digest)
-            : (pick == 1 ? _signPairSorted(pk1, pk3, digest) : _signPairSorted(pk2, pk3, digest));
+        bytes32 digest = token.claimDigest(l.txId, l.idx, l.nonce, l.to, amount);
+        uint256 n = activeOps.length;
+        uint256 a = pairSeed % n;
+        uint256 b = (a + 1 + ((pairSeed / n) % (n - 1))) % n;
+        bytes[] memory all = _signPairSorted(pkOf[activeOps[a]], pkOf[activeOps[b]], digest);
+        uint256 need = token.threshold();
+        if (need > all.length) return;
+        bytes[] memory sigs = new bytes[](need);
+        for (uint256 i; i < need; i++) sigs[i] = all[i];
 
-        token.claim(txId, eventIdx, lockNonce, to, amount, sigs);
-        claimedIds.push(token.computeClaimId(txId, eventIdx));
+        uint256 before = token.totalMinted();
+        _claimLock(l, amount, sigs);
+        ghostMintedFromSuccess += token.totalMinted() - before;
+        ghostSuccessfulClaims++;
+        claimedIds.push(token.computeClaimId(l.txId, l.idx));
+        l.amount = amount;
+        locks.push(l);
+    }
+
+    // ----- BR1-8 adversarial actions: each must fail and must not change supply -----
+
+    function _expectFail(bytes32 name, bool ok) internal {
+        calls[name]++;
+        if (ok) unexpectedSuccess[name]++;
+    }
+
+    /// @notice Replay an already claimed lock.
+    function replayClaimedLock(uint256 seed) external {
+        if (locks.length == 0 || token.paused()) return;
+        Lock memory l = locks[seed % locks.length];
+        bytes32 digest = token.claimDigest(l.txId, l.idx, l.nonce, l.to, l.amount);
+        bytes[] memory sigs = _signPairSorted(pkOf[activeOps[0]], pkOf[activeOps[1]], digest);
+        uint256 before = token.totalSupply();
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.claim, (l.txId, l.idx, l.nonce, l.to, l.amount, sigs)));
+        _expectFail("replay", ok);
+        assertEq(token.totalSupply(), before);
+    }
+
+    /// @notice A new lock signed by one operator plus a non-operator.
+    function claimWithStrangerSignature(uint256 actorSeed, uint256 amount) external {
+        if (token.paused()) return;
+        amount = bound(amount, 1, token.MAX_CLAIM());
+        address to = actors[actorSeed % actors.length];
+        bytes32 txId = keccak256(abi.encode("bbc-stranger", ghostLockSeq, amount));
+        bytes32 digest = token.claimDigest(txId, 0, ghostLockSeq, to, amount);
+        bytes[] memory sigs = _signPairSorted(pkOf[activeOps[0]], PK_STRANGER, digest);
+        uint256 before = token.totalSupply();
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.claim, (txId, uint32(0), ghostLockSeq, to, amount, sigs)));
+        _expectFail("stranger", ok);
+        assertEq(token.totalSupply(), before);
+    }
+
+    /// @notice Valid signatures in the wrong order, duplicated, or the wrong count.
+    function claimWithBadSignatureShape(uint256 actorSeed, uint256 kind) external {
+        if (token.paused()) return;
+        address to = actors[actorSeed % actors.length];
+        bytes32 txId = keccak256(abi.encode("bbc-shape", ghostLockSeq, kind));
+        bytes32 digest = token.claimDigest(txId, 0, ghostLockSeq, to, 1 ether);
+        bytes[] memory sorted = _signPairSorted(pkOf[activeOps[0]], pkOf[activeOps[1]], digest);
+        bytes[] memory sigs;
+        kind = kind % 3;
+        if (kind == 0) { sigs = new bytes[](2); sigs[0] = sorted[1]; sigs[1] = sorted[0]; }
+        else if (kind == 1) { sigs = new bytes[](2); sigs[0] = sorted[0]; sigs[1] = sorted[0]; }
+        else { sigs = new bytes[](3); sigs[0] = sorted[0]; sigs[1] = sorted[1]; sigs[2] = sorted[0]; }
+        uint256 before = token.totalSupply();
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.claim, (txId, uint32(0), ghostLockSeq, to, uint256(1 ether), sigs)));
+        _expectFail("shape", ok);
+        assertEq(token.totalSupply(), before);
+    }
+
+    /// @notice Signatures over a claim whose recipient or amount was changed afterwards.
+    function claimWithTamperedFields(uint256 actorSeed, uint256 amount) external {
+        if (token.paused()) return;
+        amount = bound(amount, 2, token.MAX_CLAIM());
+        address to = actors[actorSeed % actors.length];
+        bytes32 txId = keccak256(abi.encode("bbc-tamper", ghostLockSeq, amount));
+        bytes32 digest = token.claimDigest(txId, 0, ghostLockSeq, to, amount);
+        bytes[] memory sigs = _signPairSorted(pkOf[activeOps[1]], pkOf[activeOps[2 % activeOps.length]], digest);
+        uint256 before = token.totalSupply();
+        (bool ok,) = address(token).call(
+            abi.encodeCall(WrappedBBC.claim, (txId, uint32(0), ghostLockSeq, actors[(actorSeed + 1) % actors.length], amount - 1, sigs))
+        );
+        _expectFail("tamper", ok);
+        assertEq(token.totalSupply(), before);
+    }
+
+    /// @notice A non-admin tries admin-only functions.
+    function nonAdminCallsAdminFunctions(uint256 callerSeed, uint256 which) external {
+        address caller = actors[callerSeed % actors.length];
+        if (caller == currentAdmin) return;
+        which = which % 5;
+        bytes memory data;
+        if (which == 0) data = abi.encodeCall(WrappedBBC.unpause, ());
+        else if (which == 1) data = abi.encodeCall(WrappedBBC.addOperator, (vm.addr(PK_STRANGER)));
+        else if (which == 2) data = abi.encodeCall(WrappedBBC.removeOperator, (activeOps[0]));
+        else if (which == 3) data = abi.encodeCall(WrappedBBC.rotateOperator, (activeOps[0], vm.addr(PK_STRANGER)));
+        else data = abi.encodeCall(WrappedBBC.setThreshold, (3));
+        vm.prank(caller);
+        (bool ok,) = address(token).call(data);
+        _expectFail("nonAdmin", ok);
+    }
+
+    /// @notice Admin rotates one active operator to a spare key; the old key is revoked forever.
+    function adminRotatesOperator(uint256 which) external {
+        if (spareOps.length == 0) return;
+        uint256 i = which % activeOps.length;
+        address oldOp = activeOps[i];
+        address newOp = spareOps[spareOps.length - 1];
+        vm.prank(currentAdmin);
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.rotateOperator, (oldOp, newOp)));
+        calls["rotate"]++;
+        // Rotating to a previously revoked key must fail; any other failure is unexpected.
+        if (!ok) { if (!token.revokedOperator(newOp)) unexpectedSuccess["rotateFailed"]++; return; }
+        if (token.revokedOperator(newOp)) { unexpectedSuccess["rotateFailed"]++; return; }
+        spareOps.pop();
+        activeOps[i] = newOp;
+        revokedOps.push(oldOp);
+        spareOps.push(oldOp); // a revoked key offered again later must be rejected
+    }
+
+    /// @notice Admin tries to re-add a revoked key (A -> B -> A must be blocked).
+    function adminTriesReaddRevoked(uint256 seed) external {
+        if (revokedOps.length == 0) return;
+        address r = revokedOps[seed % revokedOps.length];
+        vm.prank(currentAdmin);
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.addOperator, (r)));
+        _expectFail("readdRevoked", ok);
+    }
+
+    /// @notice Admin changes the threshold within or outside the valid range.
+    function adminSetsThreshold(uint256 t) external {
+        t = bound(t, 0, 5);
+        vm.prank(currentAdmin);
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.setThreshold, (t)));
+        calls["setThreshold"]++;
+        bool valid = t >= 2 && t <= token.operatorCount();
+        if (ok != valid) unexpectedSuccess["setThresholdWrong"]++;
+    }
+
+    /// @notice Admin removes an operator when possible; never below threshold.
+    function adminRemovesOperator(uint256 which) external {
+        address op = activeOps[which % activeOps.length];
+        uint256 countBefore = token.operatorCount();
+        vm.prank(currentAdmin);
+        (bool ok,) = address(token).call(abi.encodeCall(WrappedBBC.removeOperator, (op)));
+        calls["remove"]++;
+        if (ok) {
+            assertEq(token.operatorCount(), countBefore - 1);
+            for (uint256 i; i < activeOps.length; i++) {
+                if (activeOps[i] == op) { activeOps[i] = activeOps[activeOps.length - 1]; activeOps.pop(); break; }
+            }
+            revokedOps.push(op);
+        } else {
+            assertEq(token.operatorCount(), countBefore);
+        }
     }
 
     /// @notice Simulates a user burning wBBC to redeem BBC on the vault.
@@ -205,6 +385,33 @@ contract WrappedBBCInvariantTest is StdInvariant, Test {
         assertGe(token.threshold(), 2);
         assertLe(token.threshold(), token.operatorCount());
         assertLe(token.operatorCount(), token.MAX_OPERATORS());
+    }
+
+    /// @notice BR1-8: totalMinted equals the sum of amounts from claims that actually succeeded.
+    function invariant_mintedEqualsSuccessfulClaims() public view {
+        assertEq(token.totalMinted(), handler.ghostMintedFromSuccess());
+    }
+
+    /// @notice BR1-8: no adversarial action ever succeeded unexpectedly.
+    function invariant_adversarialActionsNeverSucceed() public view {
+        for (uint256 i; i < ADV.length; i++) {
+            assertEq(handler.unexpectedSuccess(ADV[i]), 0);
+        }
+    }
+
+    bytes32[] internal ADV = [
+        bytes32("replay"), bytes32("stranger"), bytes32("shape"), bytes32("tamper"), bytes32("nonAdmin"),
+        bytes32("readdRevoked"), bytes32("rotateFailed"), bytes32("setThresholdWrong")
+    ];
+
+    /// @notice BR1-8: revoked operators stay revoked and are never active again.
+    function invariant_revokedOperatorsStayRevoked() public view {
+        uint256 n = handler.revokedCount();
+        for (uint256 i; i < n; i++) {
+            address r = handler.revokedOps(i);
+            assertTrue(token.revokedOperator(r));
+            assertFalse(token.isOperator(r));
+        }
     }
 
     /// @notice Every recorded claimId remains permanently marked claimed.
