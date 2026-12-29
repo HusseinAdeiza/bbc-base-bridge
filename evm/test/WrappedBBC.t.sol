@@ -273,10 +273,10 @@ contract WrappedBBCTest is Test {
         vm.expectRevert(WrappedBBC.InvalidSignatureCount.selector);
         token.claim(txId, 0, 1, alice, 10 ether, oneSig);
 
-        // Too many signatures (> operatorCount)
-        bytes[] memory fourSigs = new bytes[](4);
+        // Too many signatures (!= threshold, L-3)
+        bytes[] memory threeSigs = new bytes[](3);
         vm.expectRevert(WrappedBBC.InvalidSignatureCount.selector);
-        token.claim(txId, 0, 1, alice, 10 ether, fourSigs);
+        token.claim(txId, 0, 1, alice, 10 ether, threeSigs);
     }
 
     function test_claimDomainSeparationAcrossChainIdContractAndBbcChainId() public {
@@ -447,6 +447,25 @@ contract WrappedBBCTest is Test {
         token.unpause();
 
         // Admin CAN unpause
+        vm.prank(admin);
+        token.unpause();
+        assertFalse(token.paused());
+
+        // Any 1-of-3 active operator can trigger emergency pause (M-6), but cannot unpause
+        vm.prank(op1);
+        token.pause();
+        assertTrue(token.paused());
+
+        vm.prank(op1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControl.AccessControlUnauthorizedAccount.selector,
+                op1,
+                adminRole
+            )
+        );
+        token.unpause();
+
         vm.prank(admin);
         token.unpause();
         assertFalse(token.paused());

@@ -233,7 +233,7 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
         if (amount == 0 || amount > MAX_CLAIM) revert InvalidAmount();
 
         uint256 sigLen = sigs.length;
-        if (sigLen < threshold || sigLen > operatorCount) revert InvalidSignatureCount();
+        if (sigLen != threshold) revert InvalidSignatureCount();
 
         bytes32 claimId = computeClaimId(bbcTxId, bbcEventIndex);
         if (claimed[claimId]) revert AlreadyClaimed(claimId);
@@ -280,8 +280,12 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     // Pause & Operator Administration
     // -------------------------------------------------------------------------
 
-    /// @notice Pauses `claim` and `burnToBBC`. Callable by `PAUSER_ROLE` (guardian or admin).
-    function pause() external onlyRole(PAUSER_ROLE) {
+    /// @notice Pauses `claim` and `burnToBBC`. Callable by `PAUSER_ROLE` (guardian multisig or admin)
+    ///         or any active operator (1-of-3 emergency brake; M-6). Unpausing requires `DEFAULT_ADMIN_ROLE`.
+    function pause() external {
+        if (!hasRole(PAUSER_ROLE, msg.sender) && !isOperator[msg.sender]) {
+            revert AccessControlUnauthorizedAccount(msg.sender, PAUSER_ROLE);
+        }
         _pause();
     }
 
