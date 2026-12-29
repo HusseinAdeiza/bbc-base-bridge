@@ -9,3 +9,6 @@ broadcast/
 
 relayer/node_modules/
 relayer/state.json*
+evm/out/
+evm/cache/
+evm/broadcast/
