@@ -454,12 +454,18 @@ function installChainStub() {
       result = { chain_id: 3149922305, genesis_id: GENESIS, best_height: bestHeight, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };
     } else if (method === 'bbc_getTransaction') {
       const tx = txTable[params.txid];
-      if (!tx) return { ok: true, status: 200, json: async () => ({ error: { message: 'not found' } }) };
+      if (!tx) return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, error: { code: -32004, message: 'not found' } }) };
       result = tx;
     } else if (method === 'bbc_getReceipt') {
       result = receiptTable[params.txid] ?? { status: 'failed' };
+    } else if (method === 'bbc_call') {
+      assert.equal(params.entry, 'released');
+      const found = [...releasedBurns].some((b) => b.replace(/^0x/, '') === params.args);
+      result = { ok: true, output: found ? '01' : '00', gas_used: 1000, error: null };
     } else if (method === 'bbc_getLogs') {
-      const items = [...releasedBurns].map((b) => ({ height: 500, data: b.replace(/^0x/, '') + '00'.repeat(48) }));
+      const items = [...releasedBurns]
+        .map((b) => ({ height: 500, data: b.replace(/^0x/, '') + '00'.repeat(48) }))
+        .filter((l) => l.height >= params.from_height && l.height <= params.to_height);
       result = { items, next_cursor: null };
     } else throw new Error('unexpected ' + method);
     return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result }) };

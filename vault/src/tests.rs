@@ -332,3 +332,34 @@ fn views_reject_input_and_value_and_change_nothing() {
     assert_eq!(h.storage, before);
     assert!(h.events.is_empty());
 }
+#[test]
+fn cw5_released_view_reads_release_record() {
+    let mut h = host();
+    let view = |h: &mut MockHost, burn: u8| h.run(STRANGER, &[burn; 32], super::released);
+    assert_eq!(view(&mut h, 9).unwrap(), vec![0]);
+    let p = proposal(9, RECIP, ONE_BBC);
+    release_as(&mut h, OP1, &p).unwrap();
+    // One vote is not a release.
+    assert_eq!(view(&mut h, 9).unwrap(), vec![0]);
+    release_as(&mut h, OP2, &p).unwrap();
+    let mut key = vec![b'D'];
+    key.extend_from_slice(&[9; 32]);
+    assert_eq!(h.storage.get(&key), Some(&vec![1]));
+    let before = h.storage.clone();
+    assert_eq!(view(&mut h, 9).unwrap(), vec![1]);
+    assert_eq!(view(&mut h, 8).unwrap(), vec![0]);
+    assert_eq!(h.storage, before);
+
+    for len in [0, 31, 33] {
+        assert_eq!(
+            h.run(STRANGER, &vec![9; len], super::released),
+            Err(Error::InvalidArgument)
+        );
+    }
+    h.value = 1;
+    assert_eq!(
+        h.run(STRANGER, &[9; 32], super::released),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 0;
+}
