@@ -1,0 +1,37 @@
+[package]
+name = "bbc-crypto"
+description = "Blazar Bot Chain cryptography: SHA3-256 hashing, PQ signatures (ML-DSA-65), bech32m addresses"
+version = "0.1.0-beta.2"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Key generation and signing. Nodes only need verification; wallets/SDK/tests enable this.
+signing = ["dep:getrandom", "ml-dsa/getrandom"]
+# Encrypted seed keystore (Argon2id + XChaCha20-Poly1305). Wallets / SDK only.
+keystore = ["signing", "dep:argon2", "dep:chacha20poly1305"]
+# `MlDsa65Keypair::sign_deterministic` (rnd = 0): tests, fuzzing and known-answer vectors
+# ONLY. Enabled from dev-dependencies and test harnesses; never by a shipped binary
+# (pinned by tests/adversarial/tests/supply_chain.rs; docs/ML-DSA-PREMAINNET.md B).
+deterministic-signing = ["signing"]
+
+[dependencies]
+sha3 = { version = "=0.12.0", default-features = false }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+bech32 = { version = "=0.12.0", default-features = false, features = ["alloc"] }
+thiserror = { version = "2", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
+subtle = { version = "2.6", default-features = false }
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"], optional = true }
+# Second, independent ML-DSA-65 verifier (formally verified arithmetic/NTT/serialisation;
+# portable backend only, no SIMD features). Consensus accepts a signature only if BOTH
+# `ml-dsa` and `libcrux-ml-dsa` accept it (docs/ML-DSA-PREMAINNET.md A, "dual-verify").
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+
+[lints]
+workspace = true

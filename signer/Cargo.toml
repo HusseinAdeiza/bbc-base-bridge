@@ -8,9 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-bbc-sdk = { path = "../../blazar-bot-chain/crates/bbc-sdk" }
-bbc-types = { path = "../../blazar-bot-chain/crates/bbc-types" }
-bbc-crypto = { path = "../../blazar-bot-chain/crates/bbc-crypto", features = ["signing", "keystore"] }
+bbc-sdk = { path = "../vendor/bbc-chain/bbc-sdk" }
+bbc-types = { path = "../vendor/bbc-chain/bbc-types" }
+bbc-crypto = { path = "../vendor/bbc-chain/bbc-crypto", features = ["signing", "keystore"] }
 serde_json = "1"
 hex = "0.4"
 zeroize = "1"

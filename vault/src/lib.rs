@@ -11,7 +11,17 @@
 //! - `VaultLocked`   = nonce u64 | sender[32] | evm_address[20] | amount u128 (76 bytes).
 //! - `VaultReleased` = the 80-byte release proposal.
 //! - `VaultPaused` / `VaultUnpaused` = epoch u64 (8 bytes).
-//! - `VaultVote` = kind u8 (1 release, 2 pause, 3 unpause) | operator index u8 | votes u8.
+//! - `VaultVote` = kind u8 (1 release, 2 pause, 3 unpause) | operator index u8 | votes u8,
+//!   followed for release votes (kind 1) by the burn_id[32], so a UI can match votes to burns
+//!   without looking up the transaction (35 bytes; pause/unpause votes stay 3 bytes).
+//!
+//! Read-only views (call with `bbc_call`; all reject attached value):
+//! - `paused()`          -> 1 byte: 1 if paused, else 0.
+//! - `daily_remaining()` -> u128 LE: release allowance left in the current day.
+//! - `day_index()`       -> u64 LE: current day index (block height / 2,880).
+//! - `released(burn_id[32])` -> u8: 1 if the burn was released, else 0 (current tip).
+//!
+//! The first three views reject input; `released` requires exactly 32 bytes.
 //!
 //! Brakes (match `evm/WrappedBBC.sol`): per-tx cap 100 BBC on lock, release and burn;
 //! 1,000 BBC per day release cap (day = block height / 2,880, i.e. 24 h of 30 s blocks);
@@ -94,7 +104,7 @@ fn operator_index(caller: &Addr) -> Result<u8> {
         .ok_or(Error::Unauthorized)
 }
 
-fn paused(h: &impl Host) -> Result<bool> {
+fn is_paused(h: &impl Host) -> Result<bool> {
     Ok(get_array::<1>(h, b"paused")?.is_some_and(|v| v[0] == 1))
 }
 
@@ -110,7 +120,7 @@ pub fn lock(h: &mut impl Host) -> Result<()> {
     if !operators_configured() {
         return Err(Error::InvalidState);
     }
-    if paused(h)? {
+    if is_paused(h)? {
         return Err(Error::InvalidState);
     }
     let mut to = [0u8; 20];
@@ -164,7 +174,7 @@ pub fn release(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
     let bit = operator_index(&h.caller())?;
-    if paused(h)? {
+    if is_paused(h)? {
         return Err(Error::InvalidState);
     }
     let mut r = Reader::new(&buf);
@@ -197,7 +207,12 @@ pub fn release(h: &mut impl Host) -> Result<()> {
     let votes = prev | mask;
     if votes.count_ones() < THRESHOLD {
         h.storage_write(&vote, &[votes]);
-        h.emit(&VOTE, &[1, bit, votes]);
+        let mut ev = [0u8; 35];
+        ev[0] = 1;
+        ev[1] = bit;
+        ev[2] = votes;
+        ev[3..].copy_from_slice(&burn_id);
+        h.emit(&VOTE, &ev);
         return Ok(());
     }
     charge_daily(h, amount)?;
@@ -210,8 +225,8 @@ pub fn release(h: &mut impl Host) -> Result<()> {
 fn vote_pause(h: &mut impl Host, kind: u8) -> Result<()> {
     no_input_no_value(h)?;
     let bit = operator_index(&h.caller())?;
-    let is_paused = paused(h)?;
-    if (kind == K_PAUSE_VOTE && is_paused) || (kind == K_UNPAUSE_VOTE && !is_paused) {
+    let now_paused = is_paused(h)?;
+    if (kind == K_PAUSE_VOTE && now_paused) || (kind == K_UNPAUSE_VOTE && !now_paused) {
         return Err(Error::InvalidState);
     }
     // Votes are keyed by kind and epoch, so votes from an earlier pause cycle never carry over.
@@ -256,8 +271,69 @@ pub fn unpause(h: &mut impl Host) -> Result<()> {
     vote_pause(h, K_UNPAUSE_VOTE)
 }
 
+/// View: `released(burn_id[32])` -> u8: 1 if `D || burn_id` exists, else 0.
+pub fn released(h: &mut impl Host) -> Result<()> {
+    let mut burn_id = [0u8; 32];
+    if h.value() != 0 || h.input_len() != 32 || h.input(&mut burn_id)? != 32 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut key = [0u8; 33];
+    key[0] = b'D';
+    key[1..].copy_from_slice(&burn_id);
+    let v = u8::from(get_array::<1>(h, &key)?.is_some());
+    h.set_return(&[v]);
+    Ok(())
+}
+
+/// View: `paused()` -> 1 byte (1 paused, 0 not).
+pub fn paused(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    h.set_return(&[u8::from(is_paused(h)?)]);
+    Ok(())
+}
+
+/// Release amount already charged on day `day` (0 if the stored day differs).
+fn released_on_day(h: &impl Host, day: u64) -> Result<u128> {
+    let same_day = h.storage_read(b"rday", &mut [0u8; 8])?.is_some() && get_u64(h, b"rday")? == day;
+    Ok(match get_array::<16>(h, b"rsum")? {
+        Some(b) if same_day => u128::from_le_bytes(b),
+        _ => 0,
+    })
+}
+
+fn current_day(h: &impl Host) -> Result<u64> {
+    h.block_height()
+        .checked_div(DAY_BLOCKS)
+        .ok_or(Error::InvalidState)
+}
+
+/// View: `daily_remaining()` -> u128 LE, the release allowance left today.
+pub fn daily_remaining(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    let used = released_on_day(h, current_day(h)?)?;
+    let left = DAILY_RELEASE_LIMIT.saturating_sub(used);
+    h.set_return(&left.to_le_bytes());
+    Ok(())
+}
+
+/// View: `day_index()` -> u64 LE, block height / 2,880.
+pub fn day_index(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    h.set_return(&current_day(h)?.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
-bbc_contract_env::export!(lock, release, pause, unpause);
+bbc_contract_env::export!(
+    lock,
+    release,
+    pause,
+    unpause,
+    paused,
+    daily_remaining,
+    day_index,
+    released
+);
 
 #[cfg(test)]
 mod tests;

@@ -42,6 +42,7 @@ if (!keystoreConfigured && !(env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KE
   throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
 }
 
+function strip0xSafe(s) { return String(s ?? '').trim().replace(/^0x/i, '').toLowerCase(); }
 const LOCKED_TOPIC = Buffer.from('VaultLocked').toString('hex').padEnd(64, '0');
 const BBC_CHAIN_ID = Number(env.BBC_CHAIN_ID);
 // BR1-6: BBC chain id -> bech32m HRP (bbc-types params.rs, bbc-crypto address.rs).
@@ -50,13 +51,27 @@ const EXPECTED_HRP = HRP_BY_BBC_CHAIN_ID[BBC_CHAIN_ID];
 if (!EXPECTED_HRP) throw new Error('BBC_CHAIN_ID must be 3149922305 (mainnet), 3149922306 (testnet) or 3149922307 (regtest)');
 const BBC_GENESIS_ID = strip0xSafe(env.BBC_GENESIS_ID);
 if (!/^[0-9a-f]{64}$/.test(BBC_GENESIS_ID)) throw new Error('BBC_GENESIS_ID must be 64 hex chars');
-function strip0xSafe(v) { return String(v ?? '').replace(/^0x/, '').toLowerCase(); }
 const BBC_MIN_CONFIRMATIONS = Math.max(120, Number(env.BBC_MIN_CONFIRMATIONS || 120));
 const EVM_CHAIN_ID = Number(env.EVM_CHAIN_ID);
 const TOKEN_ADDR = getAddress(env.TOKEN);
-const MAX_BURN = 100n * 10n ** 18n; // must equal WrappedBBC.MAX_BURN and vault MAX_RELEASE
 const EVM_RESCAN_BLOCKS = Math.max(0, Number(env.EVM_RESCAN_BLOCKS || 5));
 const RPC_TIMEOUT_MS = Number(env.RPC_TIMEOUT_MS || 15_000);
+const RPC_MAX_RESPONSE_BYTES = Number(env.RPC_MAX_RESPONSE_BYTES || 4 * 1024 * 1024);
+
+
+// M-2: reorg-guard policy. `require` (default): do not sign while the node reports the guard
+// off. `allow-with-min-confs`: sign anyway, still only after >= 120 confirmations.
+const REORG_GUARD_POLICY = env.REORG_GUARD_POLICY || (env.ALLOW_WITHOUT_REORG_GUARD === '1' ? 'allow-with-min-confs' : 'require');
+if (!['require', 'allow-with-min-confs'].includes(REORG_GUARD_POLICY)) {
+  throw new Error('REORG_GUARD_POLICY must be require or allow-with-min-confs');
+}
+if (!Number.isFinite(BBC_MIN_CONFIRMATIONS)) throw new Error('bad BBC_MIN_CONFIRMATIONS');
+
+// Release states (H-1). Only `confirmed` and `final_already_released` are done.
+export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
+const DONE_STATES = new Set(['confirmed', 'final_already_released']);
+const ONE_BBC = 10n ** 18n;
+const MAX_RELEASE = 100n * ONE_BBC; // vault MAX_RELEASE / token MAX_BURN
 
 // M-4: Decode VAULT bech32m at startup and verify it matches VAULT_HEX.
 const vaultAddr = env.VAULT.trim().toLowerCase();
@@ -163,7 +178,7 @@ const evm = createPublicClient({ transport: evmTransport });
 const evmWallet = createWalletClient({ account, transport: evmTransport });
 const run = promisify(execFile);
 
-const RPC_MAX_BYTES = Number(env.RPC_MAX_BYTES || 4 * 1024 * 1024);
+const RPC_MAX_BYTES = Number(env.RPC_MAX_BYTES || env.RPC_MAX_RESPONSE_BYTES || 4 * 1024 * 1024);
 const PEER_MAX_BYTES = Number(env.PEER_MAX_BYTES || 64 * 1024);
 
 // BR1-7 / M-5: read a response body with a hard byte cap, checking Content-Length first
@@ -172,7 +187,7 @@ export async function readJsonBounded(res, maxBytes) {
   const declared = Number(res.headers?.get?.('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) throw new Error('response too large: ' + declared + ' > ' + maxBytes);
   if (!res.body || typeof res.body.getReader !== 'function') {
-    const text = await res.text();
+    const text = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
     if (Buffer.byteLength(text) > maxBytes) throw new Error('response too large');
     return JSON.parse(text);
   }
@@ -202,8 +217,34 @@ async function rpc(method, params = {}) {
   });
   if (res.ok === false) throw new Error('BBC RPC HTTP ' + res.status);
   const body = await readJsonBounded(res, RPC_MAX_BYTES);
-  if (body.error) throw new Error(body.error.message);
+  if (body.error) {
+    const e = new Error(body.error.message);
+    e.rpcNotFound = body.error.code === -32004
+      && body.error.message === 'not found'
+      && body.result === undefined
+      && (body.id === undefined || body.id === 1);
+    throw e;
+  }
+  if (body.result === undefined) throw new Error(`BBC RPC ${method}: missing result`);
   return body.result;
+}
+
+// CW-1: only the node's explicit not-found error (-32004) means the transaction is unknown.
+async function getTransactionOrNull(txid) {
+  let tx;
+  try {
+    tx = await rpc('bbc_getTransaction', { txid });
+  } catch (e) {
+    if (e?.rpcNotFound === true) return null;
+    throw e;
+  }
+  if (!tx || typeof tx !== 'object' || Array.isArray(tx)) {
+    throw new Error('bbc_getTransaction: malformed response');
+  }
+  if (tx.height !== null && !Number.isSafeInteger(tx.height)) {
+    throw new Error('bbc_getTransaction: malformed height');
+  }
+  return tx;
 }
 
 const le = (b) => BigInt('0x' + (Buffer.from(b).reverse().toString('hex') || '0'));
@@ -276,24 +317,34 @@ async function sign(log, target = state.claims) {
   target[claimId] = { ...claim, signer: account.address, signature };
 }
 
-async function poll() {
-  const info = await rpc('bbc_chainInfo');
-  // BR1-2: fail closed when the node omits either field or either differs.
-  if (!info || info.chain_id === undefined || info.chain_id === null) throw new Error('BBC_RPC chain_id missing');
+// H-2 / BR1-2: refuse to work with a node on another BBC chain or genesis.
+export function assertPinnedChain(info) {
+  if (!info || !Number.isSafeInteger(Number(info.chain_id)) || info.chain_id === undefined || info.chain_id === null) {
+    throw new Error('bbc_chainInfo: missing chain_id');
+  }
   if (Number(info.chain_id) !== BBC_CHAIN_ID) {
     throw new Error('BBC_RPC chain_id mismatch: got ' + info.chain_id + ', expected ' + BBC_CHAIN_ID);
   }
-  if (typeof info.genesis_id !== 'string' || !/^(0x)?[0-9a-fA-F]{64}$/.test(info.genesis_id)) {
-    throw new Error('BBC_RPC genesis_id missing or malformed');
+  if (typeof info.genesis_id !== 'string' || strip0x(info.genesis_id) !== BBC_GENESIS_ID) {
+    throw new Error('BBC_RPC genesis_id mismatch (or missing): expected pinned BBC_GENESIS_ID');
   }
-  if (strip0x(info.genesis_id) !== BBC_GENESIS_ID) throw new Error('BBC_RPC genesis_id mismatch');
-  if (!info.finality?.reorg_guard_enforced && env.ALLOW_WITHOUT_REORG_GUARD !== '1') {
-    return console.warn('reorg guard off, waiting');
+}
+
+async function poll() {
+  const info = await rpc('bbc_chainInfo');
+  assertPinnedChain(info);
+  if (!info.finality?.reorg_guard_enforced && REORG_GUARD_POLICY === 'require') {
+    return console.warn('reorg guard off, waiting (REORG_GUARD_POLICY=require)');
   }
-  const requiredConfs = Math.max(
-    BBC_MIN_CONFIRMATIONS,
-    Number(info.finality?.recommended_confirmations ?? BBC_MIN_CONFIRMATIONS),
-  );
+  if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) {
+    throw new Error('bbc_chainInfo: best_height is not a non-negative integer');
+  }
+  const rec = info.finality?.recommended_confirmations;
+  if (rec !== undefined && (!Number.isSafeInteger(rec) || rec < 0)) {
+    throw new Error('bbc_chainInfo: recommended_confirmations is not a non-negative integer');
+  }
+  // M-2: never fewer than 120 confirmations, whatever the node recommends.
+  const requiredConfs = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
   const safe = info.best_height - requiredConfs;
   while (state.next <= safe) {
     const to = Math.min(state.next + 999, safe);
@@ -370,9 +421,37 @@ async function pollBurns(client = evm) {
     }
     const key = expectedId.toLowerCase();
     if (state.releases[key]) continue;
-    // L-6: only amounts the vault can release (0 < amount <= MAX_BURN = 100 BBC, fits u128).
-    if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_BURN) {
-      console.error('ignoring Burned log with out-of-range amount for nonce ' + args.burnNonce);
+    // BR2-6: no silent skip here. Out-of-range amounts fall through to the manual_review
+    // check below, so operators are alerted instead of the burn disappearing.
+
+    // H-3 (BBC side) and L-6: never build a release the vault would refuse or that would
+    // strand funds. Such burns are recorded for manual handling and never submitted.
+    const bbcTo = String(args.bbcTo ?? '').toLowerCase();
+    let manualReason = null;
+    if (!/^0x[0-9a-f]{64}$/.test(bbcTo)) manualReason = 'bbcTo is not 32-byte hex';
+    else if (bbcTo === VAULT_HEX) manualReason = 'bbcTo is the vault itself (vault.release refuses it)';
+    else if (/^0x0{64}$/.test(bbcTo)) manualReason = 'bbcTo is the zero address';
+    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_RELEASE) {
+      manualReason = 'amount out of range (0, 100 BBC]';
+    }
+    if (manualReason) {
+      console.error('!!! ALERT: release', String(args.burnNonce), 'marked manual_review:', manualReason, '- see docs/MANUAL-REVIEW.md');
+      state.releases[key] = {
+        burnNonce: String(args.burnNonce),
+        burnId: expectedId,
+        txHash: log.transactionHash ?? null,
+        logIndex: log.logIndex ?? null,
+        blockNumber: log.blockNumber != null ? Number(log.blockNumber) : null,
+        bbcTo: args.bbcTo ?? null,
+        amount: String(args.amount),
+        payload: null,
+        state: 'manual_review',
+        manualReason,
+        releaseTxids: [],
+        receiptStatus: null,
+        submitted: false,
+        attempts: 0,
+      };
       continue;
     }
 
@@ -386,6 +465,9 @@ async function pollBurns(client = evm) {
       bbcTo: args.bbcTo,
       amount: String(args.amount),
       payload: expectedId + args.bbcTo.slice(2) + le16,
+      state: 'pending',
+      releaseTxids: [],
+      receiptStatus: null,
       submitted: false,
       attempts: 0,
     };
@@ -394,29 +476,305 @@ async function pollBurns(client = evm) {
   save();
 }
 
-let warnedRelease = false;
+// Normalise records written by older relayer versions (submitted: true/false).
+function releaseState(r) {
+  if (r.state) return r.state;
+  // Old submitted: true only meant the signer exited 0, which included dry runs and
+  // unconfirmed broadcasts. Treat it as sent with no txid so it is re-verified.
+  return r.submitted ? 'sent' : 'pending';
+}
+
+function parseSignerOutput(out) {
+  const s = String(out ?? '');
+  const txid = /^txid ([0-9a-fA-F]{64})\s*$/m.exec(s)?.[1]?.toLowerCase() ?? null;
+  const vu = /^valid_until (\d+)\s*$/m.exec(s)?.[1];
+  const status = /^release_status (\w+)\s*$/m.exec(s)?.[1] ?? null;
+  return { txid, validUntil: vu ? Number(vu) : null, status };
+}
+
+const RELEASED_TOPIC = Buffer.from('VaultReleased').toString('hex').padEnd(64, '0');
+
+// CW-5: fallback log scan is bounded. Default 10,000 confirmed blocks.
+const RELEASE_LOOKBACK = env.BBC_RELEASE_LOOKBACK_BLOCKS ? Number(env.BBC_RELEASE_LOOKBACK_BLOCKS) : 10_000;
+if (!Number.isSafeInteger(RELEASE_LOOKBACK) || RELEASE_LOOKBACK < 1 || RELEASE_LOOKBACK > 100_000) {
+  throw new Error('BBC_RELEASE_LOOKBACK_BLOCKS must be an integer from 1 to 100000');
+}
+
+// Find the height of a VaultReleased log for this burn in [from, to], or null.
+async function findReleaseLog(want, from, to) {
+  for (let hi = to; hi >= from;) {
+    const lo = Math.max(from, hi - 999);
+    let cursor;
+    let pagesSeen = 0;
+    do {
+      if (++pagesSeen > 1000) throw new Error('bbc_getLogs: too many pages');
+      const page = await rpc('bbc_getLogs', {
+        from_height: lo,
+        to_height: hi,
+        contract: vaultAddr,
+        topic: RELEASED_TOPIC,
+        ...(cursor && { cursor }),
+      });
+      if (!page || !Array.isArray(page.items)) throw new Error('bbc_getLogs: malformed page');
+      const missing = page.unavailable_blocks ?? page.unavailable_heights;
+      if (missing !== undefined && (!Array.isArray(missing) || missing.length)) {
+        throw new Error('node is missing logs (unavailable_blocks)');
+      }
+      for (const log of page.items) {
+        if (strip0x(log.data).startsWith(want)) {
+          const height = log.height;
+          if (!Number.isSafeInteger(height) || height < lo || height > hi) {
+            throw new Error('bbc_getLogs: release log has an invalid height');
+          }
+          return height;
+        }
+      }
+      cursor = page.next_cursor;
+    } while (cursor);
+    hi = lo - 1;
+  }
+  return null;
+}
+
+async function releasedView(want) {
+  const view = await rpc('bbc_call', {
+    address: vaultAddr,
+    entry: 'released',
+    args: want,
+    gas_limit: 1_000_000,
+  });
+  if (!view || view.ok !== true) {
+    throw new Error('vault released view unavailable: ' + (view?.error ?? 'malformed response'));
+  }
+  const out = typeof view.output === 'string' ? strip0x(view.output) : '';
+  if (out === '00') return false;
+  if (out === '01') return true;
+  const e = new Error('vault released view returned malformed output');
+  e.malformedView = true;
+  throw e;
+}
+
+// CW2-1: snapshot of the tip (height and block id) so a reorg or new block during the
+// released check is detected instead of being mistaken for a deep release.
+async function tipSnapshot() {
+  const info = await rpc('bbc_chainInfo');
+  assertPinnedChain(info);
+  if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) throw new Error('bbc_chainInfo: bad best_height');
+  const id = typeof info.best_id === 'string' ? strip0x(info.best_id) : '';
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('bbc_chainInfo: missing or malformed best_id');
+  return { height: info.best_height, id };
+}
+const sameTip = (a, b) => a.height === b.height && a.id === b.id;
+
+// True only if the burn was released at least minConfs deep. Uses the vault's released view;
+// bbc_call reads the current tip, so a positive view is checked against the short unconfirmed
+// tail to make sure the release itself is deep enough. Bounded logs are the fallback.
+// CW2-1: the tip (height and block id) is recorded before the first view read and again after
+// the tail scan and the final view read. A positive result that rests on "not in the tail"
+// is accepted only if the tip did not change; if it changed, blocks added after the scanned
+// tail are scanned and the answer is pending (false) unless that scan finds the log itself.
+// A release log found in the scanned range decides by its own depth.
+async function burnReleasedConfirmed(burnId, minConfs = 120) {
+  const start = await tipSnapshot();
+  const confs = Math.max(120, minConfs);
+  const tip = start.height - confs + 1;
+  if (tip < 0) return false;
+  const want = strip0x(burnId);
+  if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('bad burn id');
+
+  let view;
+  let viewAvailable = true;
+  try {
+    view = await releasedView(want);
+  } catch (e) {
+    if (e?.malformedView) throw e;
+    viewAvailable = false;
+    console.warn('released view failed; using bounded log scan:', e.message);
+  }
+  if (viewAvailable) {
+    if (!view) return false;
+    // Read the tip again after the view so a release included between the two reads is
+    // still inside the scanned tail.
+    const after = await tipSnapshot();
+    if (after.height < start.height) {
+      console.warn('release ' + want + ': chain rolled back during release check; pending');
+      return false;
+    }
+    const tailFrom = tip + 1;
+    let tailTo = after.height;
+    let scannedTip = after; // tip the located log's scan was made against
+    if (tailTo - tailFrom + 1 > Math.max(RELEASE_LOOKBACK, confs)) {
+      throw new Error('unconfirmed release window is too large');
+    }
+    let recent = tailTo >= tailFrom ? await findReleaseLog(want, tailFrom, tailTo) : null;
+    if (recent === null) {
+      // Not in the unconfirmed tail: the release is at or below tip, unless a reorg removed it.
+      const again = await releasedView(want);
+      const end = await tipSnapshot();
+      if (!again) return false;
+      if (sameTip(start, after) && sameTip(after, end)) return true;
+      // CW2-1: the tip moved. Scan anything added after the tail on the latest tip.
+      if (end.height > tailTo) {
+        if (end.height - tailFrom + 1 > Math.max(RELEASE_LOOKBACK, confs)) {
+          throw new Error('unconfirmed release window is too large');
+        }
+        recent = await findReleaseLog(want, tailTo + 1, end.height);
+        tailTo = end.height;
+        scannedTip = end;
+      }
+      if (recent === null) {
+        console.warn('release ' + want + ': tip changed during release check; pending');
+        return false;
+      }
+    }
+    const latest = await tipSnapshot();
+    // CW2-1: a tip change after the log was located can mean the log's block was replaced.
+    if (!sameTip(latest, scannedTip)) {
+      console.warn('release ' + want + ': tip changed after locating the release log; pending');
+      return false;
+    }
+    if (latest.height < recent) return false;
+    return latest.height - recent + 1 >= confs;
+  }
+
+  const from = Math.max(0, tip - RELEASE_LOOKBACK + 1);
+  const found = await findReleaseLog(want, from, tip);
+  if (found !== null) return found <= tip;
+  if (from > 0) {
+    console.warn('release ' + want + ': not found in the last ' + RELEASE_LOOKBACK + ' confirmed blocks');
+  }
+  return false;
+}
+
+// Check a sent release by its tracked txids. Returns the new state.
+async function checkSentRelease(r) {
+  const txids = r.releaseTxids || [];
+  if (!txids.length) {
+    // Legacy record or signer died before printing a txid: ask the chain whether the burn
+    // was released; otherwise retry (the vault refuses a second release of the same burn).
+    return (await burnReleasedConfirmed(r.burnId)) ? 'final_already_released' : 'failed_retryable';
+  }
+  let anyPending = false;
+  let lastStatus = null;
+  for (const txid of txids) {
+    // CW-1: any error other than an explicit not-found throws; submit() keeps the record
+    // `sent` and checks again on the next loop.
+    const tx = await getTransactionOrNull(txid);
+    if (!tx || tx.height === null || tx.height === undefined) {
+      const info = await rpc('bbc_chainInfo');
+      assertPinnedChain(info);
+      if (r.validUntil != null && Number.isSafeInteger(info.best_height) && info.best_height > r.validUntil) {
+        lastStatus = 'dropped';
+        continue;
+      }
+      anyPending = true;
+      continue;
+    }
+    if (!Number.isSafeInteger(tx.confirmations) || tx.confirmations < Math.max(120, BBC_MIN_CONFIRMATIONS)) {
+      anyPending = true;
+      continue;
+    }
+    const rcpt = await rpc('bbc_getReceipt', { txid });
+    lastStatus = rcpt?.status ?? 'unknown';
+    r.receiptStatus = lastStatus;
+    r.includedHeight = tx.height;
+    if (lastStatus === 'success') return 'confirmed';
+  }
+  if (anyPending) return 'sent';
+  if (await burnReleasedConfirmed(r.burnId)) return 'final_already_released';
+  r.receiptStatus = lastStatus ?? r.receiptStatus ?? null;
+  return 'failed_retryable';
+}
+
+function setReleaseState(r, st) {
+  r.state = st;
+  r.submitted = DONE_STATES.has(st); // legacy field: true only when done
+}
+
+// H-1: a release is done only when the signer reports a confirmed success receipt or a
+// confirmed VaultReleased for the burn. Pending txids are tracked and never re-sent while
+// they can still be included.
 async function submit() {
   if (!env.RELEASE_CMD) return;
-  // H-1: the current signer exits 0 before inclusion is confirmed, so releases stay
-  // disabled until the BBC-side H-1 fix has passed review and ENABLE_RELEASE_CMD=1 is set.
-  if (env.ENABLE_RELEASE_CMD !== '1') {
-    if (!warnedRelease) console.warn('RELEASE_CMD is set but disabled (H-1): set ENABLE_RELEASE_CMD=1 only after the BBC-side H-1 fix passes review');
-    warnedRelease = true;
-    return;
-  }
-  for (const r of Object.values(state.releases).filter((x) => !x.submitted)) {
-    r.attempts = (r.attempts || 0) + 1;
-    try {
-      await run(env.RELEASE_CMD, [r.payload], { timeout: 120_000 });
-      r.submitted = true;
-      r.lastError = null;
+  for (const r of Object.values(state.releases)) {
+    let st = releaseState(r);
+    if (DONE_STATES.has(st) || st === 'manual_review') continue;
+    if (!r.payload) continue;
+    r.releaseTxids = r.releaseTxids || [];
+
+    if (st === 'sent') {
+      try {
+        st = await checkSentRelease(r);
+      } catch (e) {
+        r.lastError = e.message;
+        save();
+        continue;
+      }
+      setReleaseState(r, st);
       save();
-    } catch (e) {
-      r.lastError = e.message;
-      save();
-      console.error('release', r.burnNonce, e.message);
+      if (st === 'sent' || DONE_STATES.has(st)) continue;
     }
+
+    r.attempts = (r.attempts || 0) + 1;
+    let out = '';
+    let code = 0;
+    try {
+      const res = await run(env.RELEASE_CMD, [r.payload], { timeout: 900_000 });
+      out = res.stdout;
+    } catch (e) {
+      out = e.stdout ?? '';
+      code = typeof e.code === 'number' ? e.code : -1;
+      r.lastError = e.message;
+    }
+    const parsed = parseSignerOutput(out);
+    if (parsed.txid && !r.releaseTxids.includes(parsed.txid)) r.releaseTxids.push(parsed.txid);
+    if (parsed.validUntil != null) r.validUntil = parsed.validUntil;
+
+    if (code === 0) {
+      if (parsed.status === 'already_released') {
+        setReleaseState(r, 'final_already_released');
+      } else if (parsed.txid) {
+        // Exit 0 is only trusted after we verify the receipt ourselves.
+        setReleaseState(r, 'sent');
+        const v = await checkSentRelease(r).catch(() => 'sent');
+        setReleaseState(r, v);
+      } else {
+        const done = await burnReleasedConfirmed(r.burnId).catch(() => false);
+        setReleaseState(r, done ? 'final_already_released' : 'failed_retryable');
+      }
+      if (DONE_STATES.has(r.state)) r.lastError = null;
+    } else if (code === 5) {
+      // Pending: broadcast but not yet confirmed, or AlreadyExists without a confirmed release.
+      setReleaseState(r, parsed.txid ? 'sent' : 'pending');
+      if (r.state === 'pending' && (await burnReleasedConfirmed(r.burnId).catch(() => false))) {
+        setReleaseState(r, 'final_already_released');
+      }
+    } else if (parsed.txid && code === -1) {
+      setReleaseState(r, 'sent'); // killed or timed out after signing: track the txid
+    } else {
+      // 10 dry run, 6 included-but-failed, 3 simulation refused, other errors.
+      const done = code === 6 && (await burnReleasedConfirmed(r.burnId).catch(() => false));
+      setReleaseState(r, done ? 'final_already_released' : 'failed_retryable');
+    }
+    save();
+    if (!DONE_STATES.has(r.state)) console.error('release', r.burnNonce, r.state, r.lastError ?? '');
   }
+}
+
+// CW-3: unresolved manual_review burns hold user funds until two operators resolve them.
+function manualReviewStatus() {
+  const count = Object.values(state.releases).filter((r) => releaseState(r) === 'manual_review').length;
+  return { count, alert: count > 0 };
+}
+
+function alertManualReview() {
+  const m = manualReviewStatus();
+  if (m.alert) {
+    console.error(
+      `!!! ALERT: ${m.count} release(s) in manual_review require 2-of-3 operator action. See docs/MANUAL-REVIEW.md !!!`,
+    );
+  }
+  return m;
 }
 
 async function submitClaims(client = evm, wallet = evmWallet) {
@@ -475,7 +833,7 @@ async function submitClaims(client = evm, wallet = evmWallet) {
   }
 }
 
-export { poll, pollBurns, submit, submitClaims, sign, state };
+export { poll, pollBurns, submit, submitClaims, sign, state, burnReleasedConfirmed, manualReviewStatus, alertManualReview };
 
 const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
 if (isMain) {
@@ -511,7 +869,27 @@ if (isMain) {
         scannedBbc: state.next,
         scannedEvm: state.evmNext,
         totalReleases: allReleases.length,
-        recentReleases: allReleases.slice(-50),
+        recentReleases: allReleases.slice(-50).map((r) => ({
+          ...r,
+          state: releaseState(r),
+          releaseTxids: r.releaseTxids ?? [],
+          receiptStatus: r.receiptStatus ?? null,
+        })),
+        manualReview: manualReviewStatus(),
+        releaseStateCounts: allReleases.reduce((acc, r) => {
+          const st = releaseState(r);
+          acc[st] = (acc[st] ?? 0) + 1;
+          return acc;
+        }, {}),
+        // Lock txids (BBC) behind each signed claim, keyed by (bbcTxId, bbcEventIndex).
+        totalClaims: Object.keys(state.claims).length,
+        recentLocks: Object.values(state.claims).slice(-50).map((c) => ({
+          claimId: c.claimId,
+          lockTxid: c.bbcTxId,
+          bbcEventIndex: c.bbcEventIndex,
+          lockNonce: c.lockNonce,
+          height: c.height ?? null,
+        })),
       }));
     }
     if (urlPath.startsWith('/claims/')) {
@@ -531,6 +909,7 @@ if (isMain) {
     for (const job of [poll, pollBurns, submit, submitClaims]) {
       await job().catch((e) => console.error(job.name, e.message));
     }
+    alertManualReview();
     await new Promise((r) => setTimeout(r, 30_000));
   }
 }
