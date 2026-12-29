@@ -1,23 +1,35 @@
-# BBC bridge framework (testnet only, untested)
+# BBC <-> Base bridge (private, testnet draft, not live)
+
+Status: **Beta · AI security-reviewed, not yet independently audited.** Nothing in this repo is deployed.
+The original draft is preserved unchanged at tag `upstream-draft`. See `docs/STATUS.md` and `docs/ROADMAP.md`.
 
 Flow: lock BBC in the vault -> wait for finality -> each operator's relayer signs ->
-user collects 2 signatures and calls `claim` on the EVM chain to mint wBBC.
-Return trip: `burnToBBC` -> operators call `release` on the vault.
+user collects 2 signatures and calls `claim` on Base to mint wBBC.
+Return trip: `burnToBBC` on Base -> operators' relayers build a `release` payload ->
+`bbc-bridge-signer` signs and sends `release` to the vault (2-of-3).
 
-Setup
-1. Vault: set OPERATORS, copy `vault/` to `contracts/examples/vault`, add it to the workspace, build and deploy.
-2. Token: deploy `evm/WrappedBBC.sol` (OpenZeppelin 5) on an EVM testnet such as Sepolia.
-3. Relayers: `npm install`, set the env vars listed in `relayer.mjs`, run one per operator.
+EVM target: **Base Sepolia (chain id 84532)** first; Base mainnet (8453) only much later.
 
-Not built yet
-- A BBC transaction signer. Burns are watched and turned into `release` payloads (see `/status`);
-  set RELEASE_CMD to your own program that sends the payload to the vault.
-- Contract tests and an end-to-end run.
+## Layout
+- `vault/` BBC WASM vault (lock, release, 2-of-3 pause/unpause, per-tx and daily release caps)
+- `signer/` Rust operator CLI that signs and sends vault calls
+- `evm/` Foundry project for `WrappedBBC.sol` (OpenZeppelin 5.7.0 vendored)
+- `relayer/` Node relayer (viem) and its tests
+- `web/` static bridge page served by the relayer
+- `vendor/` BBC contract SDK, vendored from blazar-bot-chain (see `vendor/SOURCE.md`)
 
-Web page: start a relayer and open http://localhost:8787. Token deploy now also takes a guardian address (pause).
+## Test locally (no chain, no funds)
+```sh
+cargo test --workspace                      # vault + signer unit tests
+scripts/build-vault.sh --check              # reproducible wasm build + pinned hashes
+(cd relayer && npm install && node --test)  # relayer tests against a fake node
+(cd evm && forge test)                      # WrappedBBC tests
+```
 
-Trust and risk
-- This is a trusted bridge: any 2 operators can mint or release anything. Keep keys on separate machines.
-- BBC finality is probabilistic. The node's recommended confirmations (about 120 blocks, roughly an hour
-  by default) reduce reorg risk but do not remove it, especially while hashrate is low.
-- Token has a guardian pause and a 1,000 per day mint limit; the vault has neither. No upgrade path. Get an audit, and legal advice, before real value moves.
+## Setup notes
+1. Vault: set three distinct operator addresses in `OPERATORS` before building. While they are the
+   zero placeholder every entry point refuses. Rebuild and re-pin `scripts/expected/vault.txt`.
+2. Token: deploy `evm/src/WrappedBBC.sol` on Base Sepolia only after review and explicit approval.
+3. Relayers: copy `.env.example`, set `RELEASE_CMD` to the built signer.
+
+Trust and risk: trusted 2-of-3 custody; BBC finality is probabilistic. See `docs/ROADMAP.md`.
