@@ -10,6 +10,8 @@ Return trip: `burnToBBC` on Base -> operators' relayers build a `release` payloa
 
 EVM target: **Base Sepolia (chain id 84532)** first; Base mainnet (8453) only much later.
 
+Operator procedure for burns held for manual review: [`docs/MANUAL-REVIEW.md`](docs/MANUAL-REVIEW.md).
+
 ## Layout
 - `vault/` BBC WASM vault (lock, release, 2-of-3 pause/unpause, per-tx and daily release caps)
 - `signer/` Rust operator CLI that signs and sends vault calls

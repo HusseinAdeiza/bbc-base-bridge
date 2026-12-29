@@ -1,0 +1,19 @@
+[package]
+name = "bbc-sdk"
+description = "Blazar Bot Chain Rust SDK: transaction builders, signing, client trait (basis for TS/Python SDKs)"
+version = "0.1.0-beta.2"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[features]
+default = ["signing"]
+signing = ["bbc-crypto/signing"]
+
+[dependencies]
+bbc-crypto = { path = "../bbc-crypto" }
+bbc-types = { path = "../bbc-types" }
+
+[lints]
+workspace = true
