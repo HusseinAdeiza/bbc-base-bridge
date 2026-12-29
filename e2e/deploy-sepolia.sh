@@ -14,12 +14,22 @@ set -euo pipefail
 export PATH="$HOME/.foundry/bin:$PATH"
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+BBC_RPC="${BBC_RPC:-http://127.0.0.1:18995/rpc}"
 PARAMS="${PARAMS:-/workspace/bbc-base-bridge-cw/e2e/regtest-params.json}"
 RPC="${BASE_SEPOLIA_RPC:-https://sepolia.base.org}"
 DEPLOYER_KEYSTORE="${DEPLOYER_KEYSTORE:-/home/<USER>/.bbc-bridge-sepolia/deployer.json}"
 DEPLOYER_PASSWORD_FILE="${DEPLOYER_PASSWORD_FILE:-/home/<USER>/.bbc-bridge-sepolia/deployer.pass}"
 BROADCAST=0
 [ "${1:-}" = "--broadcast" ] && BROADCAST=1
+
+export BBC_RPC
+# BR2-2: this e2e requires manual claims and no BBC releases.
+[ "${SUBMIT_CLAIMS:-}" = "0" ] || { echo "SUBMIT_CLAIMS=0 must be set explicitly" >&2; exit 2; }
+[ "${RELEASE_CMD+x}" != x ] || { echo "RELEASE_CMD must be unset for this e2e" >&2; exit 2; }
+case "${ENABLE_RELEASE_CMD:-0}" in
+  0) ;;
+  *) echo "ENABLE_RELEASE_CMD must be 0 or unset for this e2e" >&2; exit 2 ;;
+esac
 
 [ -f "$PARAMS" ] || { echo "params file not found: $PARAMS" >&2; exit 2; }
 [ "$(cast chain-id --rpc-url "$RPC")" = "84532" ] || { echo "RPC is not Base Sepolia (84532)" >&2; exit 2; }
@@ -35,6 +45,15 @@ def pick(*ks):
         if k in d and d[k] not in (None, ""):
             return d[k]
     return None
+for aliases in [("bbc_chain_id", "chain_id", "bbcChainId"), ("genesis", "genesis_id", "bbc_genesis_id")]:
+    values = [d[k] for k in aliases if k in d and d[k] not in (None, "")]
+    if aliases[0] == "genesis":
+        normalized = [str(v).lower().removeprefix("0x") for v in values]
+    else:
+        normalized = [str(v) for v in values]
+    if len(set(normalized)) > 1:
+        sys.exit("conflicting params values for " + aliases[0])
+
 vault = pick("vault_hex", "vaultHex", "VAULT_HEX")
 cid = pick("bbc_chain_id", "chain_id", "bbcChainId")
 gen = pick("genesis", "genesis_id", "bbc_genesis_id")
@@ -59,6 +78,43 @@ for o in ops:
     if not isinstance(o, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", o) or int(o, 16) == 0:
         sys.exit("invalid operator EVM address")
 if len({o.lower() for o in ops}) != 3: sys.exit("need 3 distinct operator EVM addresses")
+MAINNET_GENESIS = "738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd"
+if not isinstance(gen, str) or not re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", gen):
+    sys.exit("genesis must be 32 bytes hex")
+gen = gen[2:] if gen.startswith("0x") else gen
+gen = gen.lower()
+if gen == "0" * 64: sys.exit("genesis must not be zero")
+if gen == MAINNET_GENESIS: sys.exit("refusing BBC mainnet genesis")
+
+import os, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+try:
+    req = urllib.request.Request(
+        os.environ["BBC_RPC"],
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "bbc_chainInfo", "params": {}}).encode(),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as resp:
+        raw = resp.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024: raise ValueError("response too large")
+    body = json.loads(raw)
+    if not isinstance(body, dict) or body.get("error") is not None or body.get("id") != 1:
+        raise ValueError("invalid RPC response")
+    info = body.get("result")
+    if not isinstance(info, dict): raise ValueError("missing chain info")
+except Exception as e:
+    sys.exit("cannot read BBC regtest chain info: " + type(e).__name__)
+if type(info.get("chain_id")) is not int or info["chain_id"] != 3149922307:
+    sys.exit("BBC node is not regtest chain 3149922307")
+if info.get("network") != "regtest":
+    sys.exit("BBC node network is not regtest")
+node_gen = info.get("genesis_id")
+if not isinstance(node_gen, str) or node_gen.lower().removeprefix("0x") != gen:
+    sys.exit("genesis does not match the BBC regtest node")
+
 print("BBC_VAULT_HEX=" + shlex.quote(vault))
 print("BBC_CHAIN_ID=3149922307")
 print("BBC_GENESIS_ID=" + shlex.quote(str(gen)))
