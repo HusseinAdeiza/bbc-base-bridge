@@ -57,8 +57,10 @@ function decodeBbcAddr(s){
  if((chk>>>0)!==0x2bc830a3)throw Error('Invalid BBC address checksum.');
  let acc=0,bits=0,out=[];for(const v of data.slice(0,-6)){acc=(acc<<5)|v;bits+=5;while(bits>=8){bits-=8;out.push((acc>>>bits)&255)}}
  if(bits>=5||((acc<<(8-bits))&255)!==0||out.length!==33||out[0]!==0)throw Error('Invalid BBC address payload.');
- return '0x'+out.slice(1).map(x=>x.toString(16).padStart(2,'0')).join('');
+ return {hrp,hex:'0x'+out.slice(1).map(x=>x.toString(16).padStart(2,'0')).join('')};
 }
+// BR1-6: BBC chain id -> bech32m prefix.
+const HRP_BY_BBC_CHAIN={3149922305:'bbc',3149922306:'tbbc',3149922307:'rbbc'};
 let cfg,token,me;
 const say=t=>$('msg').textContent=t;
 const guard=fn=>async e=>{e.target.disabled=true;try{await fn()}catch(err){say(err.shortMessage||err.message)}e.target.disabled=false};
@@ -114,7 +116,13 @@ $('refresh').onclick=guard(async()=>{
 $('burn').onclick=guard(async()=>{
  need();
  const raw=$('to').value.trim();
- const to=raw.startsWith('0x')?(ethers.isHexString(raw,32)?raw.toLowerCase():(()=>{throw Error('Invalid 32-byte hex BBC address.')})()):decodeBbcAddr(raw);
+ // BR1-3: bech32m only. Raw 0x hex has no checksum, so a typo could burn to an unspendable address.
+ if(raw.startsWith('0x'))throw Error('Enter your BBC address in bech32m form (bbc1…/tbbc1…/rbbc1…), not raw hex.');
+ const dec=decodeBbcAddr(raw);
+ const want=HRP_BY_BBC_CHAIN[Number(cfg.bbcChainId)];
+ if(!want)throw Error('Unknown BBC network.');
+ if(dec.hrp!==want)throw Error('That BBC address is for a different BBC network (expected '+want+'1…).');
+ const to=dec.hex;
  if(to===cfg.vaultHex.toLowerCase())throw Error('Cannot burn to the bridge vault address.');
  const amt=ethers.parseEther($('amount').value.trim());
  say('Confirm in your wallet…');
