@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBC Bridge (testnet)</title>
+<style>
+:root{color-scheme:light;--bg:#eef0f4;--card:#fff;--fg:#161b26;--line:#aab2c0;--accent:#2946b8}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121722;--card:#1c2333;--fg:#e6e9f2;--line:#4a556d;--accent:#8ea4ff}}
+body{margin:0 auto;max-width:36rem;padding:1rem;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;margin:1rem 0}
+h1{font-size:1.4rem;margin:0}h2{font-size:1.05rem;margin:0 0 .5rem}
+input,button{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:.5rem;box-sizing:border-box}
+input{width:100%;margin:.25rem 0}button{border-color:var(--accent);margin:.25rem 0}
+code,li{overflow-wrap:anywhere}#msg{min-height:1.5em;font-weight:600}
+</style></head><body>
+<h1>BBC Bridge</h1><p>Test network only. Do not send funds you care about.</p>
+<p id="msg" role="status"></p>
+<button id="connect">Connect wallet</button> <span id="who"></span>
+<section><h2>1. Lock BBC</h2>
+<p>Call <code>lock</code> on vault <code id="vault">…</code> with the BBC you want to bridge and this argument (your wallet address):</p>
+<p><code id="arg">connect first</code></p><button id="copy">Copy argument</button></section>
+<section><h2>2. Claim wBBC</h2><p>Locks appear after about an hour of confirmations.</p>
+<label>Other relayer URLs, comma separated<input id="relayers" placeholder="http://localhost:8788"></label>
+<button id="refresh">Check my claims</button><ul id="claims"></ul></section>
+<section><h2>3. Send back to BBC</h2><p>Balance: <span id="bal">–</span> wBBC</p>
+<label>Your BBC address as 32-byte hex<input id="to" placeholder="0x…64 characters"></label>
+<label>Amount<input id="amount" inputmode="decimal"></label>
+<button id="burn">Burn wBBC</button></section>
+<script src="/ethers.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const ABI=['function claim(uint64,address,uint256,bytes[])','function claimed(uint64) view returns (bool)','function threshold() view returns (uint256)','function isOperator(address) view returns (bool)','function balanceOf(address) view returns (uint256)','function burnToBBC(bytes32,uint256)'];
+let cfg,token,me;
+const say=t=>$('msg').textContent=t;
+const guard=fn=>async e=>{e.target.disabled=true;try{await fn()}catch(err){say(err.shortMessage||err.message)}e.target.disabled=false};
+fetch('/status').then(r=>r.json()).then(c=>{cfg=c;$('vault').textContent=c.vault}).catch(()=>say('Cannot reach the relayer.'));
+async function balance(){$('bal').textContent=ethers.formatEther(await token.balanceOf(me))}
+$('connect').onclick=guard(async()=>{
+ if(!window.ethereum)throw Error('No browser wallet found.');
+ const p=new ethers.BrowserProvider(window.ethereum),s=await p.getSigner();
+ if(Number((await p.getNetwork()).chainId)!==cfg.chainId)throw Error('Switch your wallet to chain '+cfg.chainId+', then connect again.');
+ me=await s.getAddress();token=new ethers.Contract(cfg.token,ABI,s);
+ $('who').textContent=me;$('arg').textContent=me;await balance();say('Connected.');
+});
+const need=()=>{if(!token)throw Error('Connect your wallet first.')};
+$('copy').onclick=guard(async()=>{need();await navigator.clipboard.writeText(me);say('Copied.')});
+$('refresh').onclick=guard(async()=>{
+ need();
+ const urls=['',...$('relayers').value.split(',').map(u=>u.trim().replace(/\/$/,'')).filter(Boolean)];
+ const found=(await Promise.all(urls.map(u=>fetch(u+'/claims/'+me).then(r=>r.json()).catch(()=>[])))).flat();
+ // Group only claims that agree on every field, one signature per operator.
+ const groups=new Map();
+ for(const c of found){
+  // A relayer's word is not enough: check the signature really is that operator's.
+  try{
+   const hash=ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['uint256','address','bytes32','uint64','address','uint256'],[cfg.chainId,cfg.token,cfg.vaultHex,c.nonce,c.to,c.amount]));
+   if(c.to!==me||ethers.verifyMessage(ethers.getBytes(hash),c.signature)!==c.signer||!await token.isOperator(c.signer))continue;
+  }catch{continue}
+  const k=[c.nonce,c.to,c.amount].join();
+  if(!groups.has(k))groups.set(k,{c,sigs:new Map()});
+  groups.get(k).sigs.set(BigInt(c.signer),c.signature);
+ }
+ const needed=Number(await token.threshold());
+ $('claims').replaceChildren();
+ for(const {c,sigs} of groups.values()){
+  const li=document.createElement('li');
+  li.textContent=`Lock #${c.nonce}: ${ethers.formatEther(c.amount)} BBC, ${sigs.size} of ${needed} signatures `;
+  if(await token.claimed(c.nonce))li.append('(claimed)');
+  else if(sigs.size>=needed){
+   const b=document.createElement('button');b.textContent='Claim';
+   b.onclick=guard(async()=>{
+    const sorted=[...sigs].sort((a,b)=>a[0]<b[0]?-1:1).map(x=>x[1]);
+    say('Confirm in your wallet…');
+    await (await token.claim(c.nonce,c.to,c.amount,sorted)).wait();
+    li.textContent=`Lock #${c.nonce} claimed.`;await balance();say('Tokens claimed.');
+   });
+   li.append(b);
+  }
+  $('claims').append(li);
+ }
+ say(groups.size?'':'No claims yet.');
+});
+$('burn').onclick=guard(async()=>{
+ need();
+ const to=$('to').value.trim();
+ if(!ethers.isHexString(to,32))throw Error('Enter the BBC address as 0x plus 64 hex characters.');
+ const amt=ethers.parseEther($('amount').value.trim());
+ say('Confirm in your wallet…');
+ await (await token.burnToBBC(to,amt)).wait();await balance();
+ say('Burned. Operators release your BBC after the burn is final.');
+});
+</script></body></html>

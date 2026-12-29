@@ -1,0 +1,16 @@
+# Put this folder in contracts/examples/vault and add it to contracts/Cargo.toml members.
+[package]
+name = "bbc-example-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bbc-contract-sdk.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bbc-contract-env.workspace = true
