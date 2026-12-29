@@ -45,11 +45,18 @@ Rather than exposing operator hosts directly to the public internet, each operat
    - **Authentication without shared secrets:** The board recovers the EIP-712 signer from `(domain, Claim, signature)` and checks `WrappedBBC.isOperator(recovered)` (cached with 60s TTL). Non-operator or invalid signatures are rejected with `403` before touching storage.
    - **Idempotency & dedupe:** Stored in SQLite keyed by `(claimId, signer)`. Duplicate posts return `200 OK`.
    - **Rate limits:** Max 30 writes/min per operator address; max body 1 KiB.
+   - The write path is server-to-server only: no CORS headers, and browser requests are rejected.
 2. **Read path (`GET /api/claims/:evmAddress`, `GET /api/claim/:claimId`):**
-   - Public, read-only, cacheable (immutable once `threshold` signatures exist and `isClaimed == true`).
-   - Per-IP rate limit at Caddy (e.g. 60 req/min/IP) and CORS restricted to `https://bridge.blazarforce.net`.
+   - Public, read-only, short-lived caching. The address listing is paginated.
+   - Per-IP rate limit at Caddy (e.g. 60 req/min/IP).
+   - CORS, without credentials, allows only `https://bridge.blazarforce.net`,
+     `https://nft.blazarforce.net`, and `http://localhost:<port>` when development CORS is enabled.
+   - Response JSON, errors, pagination and CORS are defined in [SIG-BOARD-API.md](SIG-BOARD-API.md).
+     The board itself is not implemented yet.
 3. **Permissionless Submission:**
-   - The user's browser (or any relayer with `SUBMIT_CLAIMS=1`) fetches the 2+ signatures, verifies them locally against `WrappedBBC.isOperator`, sorts strictly ascending by signer address, and calls `WrappedBBC.claim(...)`.
+   - The user's browser (or any relayer with `SUBMIT_CLAIMS=1`) fetches the signatures, verifies them
+     locally against `WrappedBBC.isOperator`, sorts strictly ascending by signer address, and calls
+     `WrappedBBC.claim(...)` with exactly `threshold` signatures (BR1-1).
    - Front-running is harmless: `to` is fixed inside the signed EIP-712 struct.
 4. **Availability & DoS Resilience:**
    - **Zero custody risk:** The board holds no private keys; a compromised board cannot forge claims or steal funds.
