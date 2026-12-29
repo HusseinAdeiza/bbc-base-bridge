@@ -64,6 +64,7 @@ See `docs/ROADMAP.md`.
 ## BBC-side review fixes, round 1 (branch `cw/bbc-side-r1`, based on Techno's `base-side` @ `00e27d7`)
 
 Local branch only, not pushed. Nothing deployed. Unit tests only.
+Source line numbers in this round-1 table refer to `c1d7190`; round-2 changes are listed below.
 
 Commits:
 - `0b9f01d` Vault read-only views, `burn_id` in release vote events, vendored chain crates (L-4).
@@ -90,9 +91,15 @@ Commits:
 | L-6 amount range | Relayer part fixed; test shadowing is in `evm/` (Techno) | `relayer/relayer.mjs:358` |
 | UI: vault views | Added | `paused`, `daily_remaining`, `day_index` (`vault/src/lib.rs:272`, `:294`, `:303`), exported at `:310`. Call with `bbc_call`. |
 | UI: burn_id in vote event | Added | Release `VaultVote` is now 35 bytes: kind, operator, votes, burn_id[32] (`vault/src/lib.rs:211`). Pause/unpause votes stay 3 bytes. |
+| CW-1 transaction lookup errors treated as unknown | Fixed (round 2) | Relayer `getTransactionOrNull` (`relayer/relayer.mjs:188`) and signer `lookup_tx` (`signer/src/main.rs:195`, deadline check `:893`). Only JSON-RPC error `-32004` with message `not found` means unknown. |
+| CW-2 failed receipt acted on after 120 confirmations | Documented only; no code change | Delay described in round 2 below. |
+| CW-3 `manual_review` recovery and alerts | Fixed (round 2), runbook and alerting | [`docs/MANUAL-REVIEW.md`](MANUAL-REVIEW.md), read-only `scripts/verify-manual-burn.mjs`, signer `--manual <payload> --yes` (`signer/src/main.rs:651`), `/status` `manualReview` (`relayer/relayer.mjs:780`) and stderr alerts (`:678`). External monitor notifications still need to be configured. |
+| CW-4 solvency monitor checks | Fixed (round 2) | `scripts/check-solvency.mjs`: pinned BBC chain/genesis, bech32m prefix, Base `eth_chainId`, vault `code_hash`, finalized Base supply. |
+| CW-5 unbounded release log scan | Fixed (round 2) | Vault view `released(burn_id[32]) -> u8` (`vault/src/lib.rs:275`); signer `burn_released` (`signer/src/main.rs:550`); relayer `burnReleasedConfirmed` (`relayer/relayer.mjs:509`). |
+| CW-6 decrypted seed zeroization | Confirmed and hardened (round 2) | `decrypt_seed` returns `SecretSeed`, which implements `ZeroizeOnDrop`. The signer also wipes it explicitly after deriving the key pair (`signer/src/main.rs:293`). |
 | UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
 
-Vault wasm re-pinned: sha256 `26ea1231…a54a`, code hash `f305f634…2ee4`, 13,336 bytes (`scripts/expected/vault.txt`).
+Vault wasm re-pinned in round 2: sha256 `b1dd92260e10ac6ddd3f230f4e396f84d1b28ae539bf74a0cd15ca9031f0fc2b`, code hash `0d024096634235e5d6d3e88ff7f6fdbbb7481c5c80104ee98ae936d5d472d220`, 13,777 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
 ### Daily caps are asymmetric
@@ -107,5 +114,35 @@ Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
 ### Signer exit codes (for `RELEASE_CMD`)
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
 4 RPC failure · 5 pending (track the printed txid) · 6 included but failed (retryable) ·
-10 dry run, nothing sent · 11 pause/unpause without `--yes`.
+10 dry run, nothing sent · 11 pause/unpause or `--manual` release without `--yes`.
 Stdout lines: `txid <hex>`, `valid_until <height>`, `release_status <status>`.
+
+## BBC-side review fixes, round 2
+
+### CW-2: delay before retrying a failed receipt
+The relayer and signer act on a failed transaction receipt only after the transaction has at
+least 120 confirmations (about one hour at 30-second blocks), or more if a higher minimum is
+configured. Until then the relayer record stays `sent` and nothing is resent. This is
+intentional, so a shallow reorg cannot cause an early retry. It delays recovery only; the vault
+still prevents a second release of the same burn. No code change was made.
+
+### CW-5: looking up released burns
+The signer and relayer first call the vault view `released(burn_id)` with `bbc_call`. If it
+returns 0, the burn is not released. `bbc_call` reads the current tip, so if it returns 1 they
+check only the unconfirmed tail (normally 119 blocks) for a matching `VaultReleased` log. If the
+log is there, the release is not yet final; if the complete tail has no such log, the release is
+at least 120 confirmations deep, and the view is read once more.
+
+If the view is unavailable (for example an older vault without the view, or an RPC error), they
+scan only the most recent confirmed blocks: `BBC_RELEASE_LOOKBACK_BLOCKS`, default 10,000,
+maximum 100,000. A malformed successful view response is an error. If the fallback does not find
+a release outside that window, it reports not proven; the relayer may retry, and the vault still
+refuses a second release. Restore access to the view or inspect such a burn manually if fallback
+warnings persist.
+
+### CW-4: running the solvency monitor
+`scripts/check-solvency.mjs` now requires `EVM_CHAIN_ID` and a single `EVM_RPC` URL, as
+before. It compares that id with `eth_chainId`, reads `totalSupply` at `finalized`, pins the
+BBC chain id and genesis like the relayer, checks the `VAULT` prefix against the BBC chain
+(`bbc`, `tbbc`, `rbbc`), and compares `bbc_getAccount` `code_hash` with
+`scripts/expected/vault.txt`. Any mismatch exits with 2.
