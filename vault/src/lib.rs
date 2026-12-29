@@ -15,10 +15,13 @@
 //!   followed for release votes (kind 1) by the burn_id[32], so a UI can match votes to burns
 //!   without looking up the transaction (35 bytes; pause/unpause votes stay 3 bytes).
 //!
-//! Read-only views (call with `bbc_call`; they reject input and attached value):
+//! Read-only views (call with `bbc_call`; all reject attached value):
 //! - `paused()`          -> 1 byte: 1 if paused, else 0.
 //! - `daily_remaining()` -> u128 LE: release allowance left in the current day.
 //! - `day_index()`       -> u64 LE: current day index (block height / 2,880).
+//! - `released(burn_id[32])` -> u8: 1 if the burn was released, else 0 (current tip).
+//!
+//! The first three views reject input; `released` requires exactly 32 bytes.
 //!
 //! Brakes (match `evm/WrappedBBC.sol`): per-tx cap 100 BBC on lock, release and burn;
 //! 1,000 BBC per day release cap (day = block height / 2,880, i.e. 24 h of 30 s blocks);
@@ -268,6 +271,20 @@ pub fn unpause(h: &mut impl Host) -> Result<()> {
     vote_pause(h, K_UNPAUSE_VOTE)
 }
 
+/// View: `released(burn_id[32])` -> u8: 1 if `D || burn_id` exists, else 0.
+pub fn released(h: &mut impl Host) -> Result<()> {
+    let mut burn_id = [0u8; 32];
+    if h.value() != 0 || h.input_len() != 32 || h.input(&mut burn_id)? != 32 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut key = [0u8; 33];
+    key[0] = b'D';
+    key[1..].copy_from_slice(&burn_id);
+    let v = u8::from(get_array::<1>(h, &key)?.is_some());
+    h.set_return(&[v]);
+    Ok(())
+}
+
 /// View: `paused()` -> 1 byte (1 paused, 0 not).
 pub fn paused(h: &mut impl Host) -> Result<()> {
     no_input_no_value(h)?;
@@ -314,7 +331,8 @@ bbc_contract_env::export!(
     unpause,
     paused,
     daily_remaining,
-    day_index
+    day_index,
+    released
 );
 
 #[cfg(test)]

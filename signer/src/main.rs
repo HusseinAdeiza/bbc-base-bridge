@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! bbc-bridge-signer <release-payload-hex>   # burn_id[32] | bbc_to[32] | amount u128 LE (80 bytes)
+//! bbc-bridge-signer --manual <release-payload-hex> --yes   # manual release (docs/MANUAL-REVIEW.md)
 //! bbc-bridge-signer pause --yes
 //! bbc-bridge-signer unpause --yes
 //! ```
@@ -33,7 +34,7 @@
 //! for the same burn id; 2 bad input/config; 3 simulation refused or reverted;
 //! 4 RPC failure; 5 pending (broadcast but not confirmed within CONFIRM_WAIT_SECS, or the
 //! wait hit an RPC error); 6 included but failed (retryable); 10 dry run ok (nothing sent);
-//! 11 manual pause/unpause without --yes.
+//! 11 manual pause/unpause or manual release without --yes.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -107,7 +108,7 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Minimal HTTP/1.1 JSON-RPC client for a loopback node (plain http only).
-fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
+fn rpc_envelope(url: &str, method: &str, params: Value) -> Result<Value, String> {
     use std::net::ToSocketAddrs;
     let rest = url
         .strip_prefix("http://")
@@ -168,7 +169,10 @@ fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
     } else {
         payload.to_string()
     };
-    let v: Value = serde_json::from_str(payload.trim()).map_err(|_| "bad JSON-RPC response")?;
+    serde_json::from_str(payload.trim()).map_err(|_| "bad JSON-RPC response".into())
+}
+
+fn rpc_result(method: &str, v: Value) -> Result<Value, String> {
     if let Some(e) = v.get("error") {
         return Err(format!(
             "{method}: {}",
@@ -180,6 +184,48 @@ fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
     v.get("result")
         .cloned()
         .ok_or_else(|| "missing result".into())
+}
+
+fn rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
+    rpc_result(method, rpc_envelope(url, method, params)?)
+}
+
+/// CW-1: `Ok(None)` only for the node's explicit not-found error (-32004). Every other
+/// failure, including transport errors and timeouts, is an error.
+fn lookup_tx(url: &str, txid: &str) -> Result<Option<Value>, String> {
+    let v = rpc_envelope(url, "bbc_getTransaction", json!({"txid": txid}))?;
+    if let Some(e) = v.get("error")
+        && e.get("code").and_then(Value::as_i64) == Some(-32004)
+        && e.get("message").and_then(Value::as_str) == Some("not found")
+        && v.get("result").is_none()
+        && v.get("id").is_none_or(|id| id.as_u64() == Some(1))
+    {
+        return Ok(None);
+    }
+    let tx = rpc_result("bbc_getTransaction", v)?;
+    if !tx.is_object() {
+        return Err("bbc_getTransaction: malformed response".into());
+    }
+    match tx.get("height") {
+        Some(Value::Null) => {}
+        Some(h) if h.as_u64().is_some() => {}
+        _ => return Err("bbc_getTransaction: malformed height".into()),
+    }
+    Ok(Some(tx))
+}
+
+/// True only when the chain is past `valid_until` and the node explicitly reports the
+/// transaction as not found. RPC errors never prove expiry.
+fn tx_expired_unknown(url: &str, txid: &str, valid_until: u64, chain: u32, genesis: &str) -> bool {
+    let Ok(tip) = rpc(url, "bbc_chainInfo", json!({})) else {
+        return false;
+    };
+    check_pinned_chain(&tip, chain, genesis).is_ok()
+        && tip
+            .get("best_height")
+            .and_then(Value::as_u64)
+            .is_some_and(|h| h > valid_until)
+        && matches!(lookup_tx(url, txid), Ok(None))
 }
 
 fn dechunk(mut s: &str) -> Result<String, String> {
@@ -238,9 +284,16 @@ fn load_key() -> MlDsa65Keypair {
     }
     let seed = bbc_crypto::keystore::decrypt_seed(&blob, &pass);
     pass.zeroize();
-    let seed =
+    // CW-6: SecretSeed implements ZeroizeOnDrop; dropping it wipes the decrypted seed.
+    let seed: bbc_crypto::secret::SecretSeed =
         seed.unwrap_or_else(|_| fail(2, "keystore rejected (wrong password or corrupt file)"));
-    MlDsa65Keypair::from_secret_seed(&seed)
+    keypair_from_seed(seed)
+}
+
+fn keypair_from_seed(mut seed: bbc_crypto::secret::SecretSeed) -> MlDsa65Keypair {
+    let kp = MlDsa65Keypair::from_secret_seed(&seed);
+    seed.zeroize();
+    kp
 }
 
 struct Call {
@@ -355,30 +408,50 @@ fn topic_hex(name: &str) -> String {
     s
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Released {
     Yes,
     No,
     Unknown,
 }
 
-/// Look for a confirmed `VaultReleased` log of `vault` whose 80-byte data starts with
-/// `burn_id`. Scans backwards from the confirmed tip in 1,000-block windows.
-fn burn_released(
+/// CW-5: maximum number of confirmed blocks scanned when the view is unavailable.
+const DEFAULT_RELEASE_LOOKBACK: u64 = 10_000;
+
+fn release_lookback() -> Result<u64, String> {
+    let v: u64 = env_or(
+        "BBC_RELEASE_LOOKBACK_BLOCKS",
+        &DEFAULT_RELEASE_LOOKBACK.to_string(),
+    )
+    .trim()
+    .parse()
+    .map_err(|_| "bad BBC_RELEASE_LOOKBACK_BLOCKS".to_string())?;
+    if !(1..=100_000).contains(&v) {
+        return Err("BBC_RELEASE_LOOKBACK_BLOCKS must be from 1 to 100000".into());
+    }
+    Ok(v)
+}
+
+/// Height of a `VaultReleased` log of `vault` for `burn_id` in the inclusive range.
+/// `Ok(Err(()))` means some logs are unavailable.
+fn find_release_log(
     url: &str,
     vault: &str,
     burn_id_hex: &str,
-    best: u64,
-    min_confs: u64,
-) -> Result<Released, String> {
-    let Some(tip) = best.checked_sub(min_confs.saturating_sub(1)) else {
-        return Ok(Released::No);
-    };
+    from: u64,
+    to: u64,
+) -> Result<Result<Option<u64>, ()>, String> {
     let topic = topic_hex("VaultReleased");
-    let mut hi = tip;
-    loop {
-        let lo = hi.saturating_sub(999);
+    let mut hi = to;
+    while hi >= from {
+        let lo = hi.saturating_sub(999).max(from);
         let mut cursor: Option<String> = None;
+        let mut pages = 0u32;
         loop {
+            pages = pages.saturating_add(1);
+            if pages > 1000 {
+                return Err("bbc_getLogs: too many pages".into());
+            }
             let mut params = json!({
                 "from_height": lo,
                 "to_height": hi,
@@ -400,16 +473,19 @@ fn burn_released(
             if let Some(m) = missing
                 && m.as_array().map(|a| !a.is_empty()).unwrap_or(true)
             {
-                return Ok(Released::Unknown);
+                return Ok(Err(()));
             }
             for log in items {
                 let data = log.get("data").and_then(Value::as_str).map(norm_hex);
-                let height = log
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(u64::MAX);
-                if data.as_deref().is_some_and(|d| d.starts_with(burn_id_hex)) && height <= tip {
-                    return Ok(Released::Yes);
+                if data.as_deref().is_some_and(|d| d.starts_with(burn_id_hex)) {
+                    let height = log
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .ok_or("bbc_getLogs: release log has no height")?;
+                    if height < lo || height > hi {
+                        return Err("bbc_getLogs: release log outside requested range".into());
+                    }
+                    return Ok(Ok(Some(height)));
                 }
             }
             cursor = page
@@ -420,10 +496,113 @@ fn burn_released(
                 break;
             }
         }
-        if lo == 0 {
-            return Ok(Released::No);
+        if lo == from || lo == 0 {
+            break;
         }
         hi = lo.saturating_sub(1);
+    }
+    Ok(Ok(None))
+}
+
+enum ViewError {
+    Unavailable(String),
+    Malformed(String),
+}
+
+fn released_view(url: &str, vault: &str, burn_id_hex: &str) -> Result<bool, ViewError> {
+    let v = rpc(
+        url,
+        "bbc_call",
+        json!({
+            "address": vault,
+            "entry": "released",
+            "args": burn_id_hex,
+            "gas_limit": 1_000_000,
+        }),
+    )
+    .map_err(ViewError::Unavailable)?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ViewError::Unavailable(format!(
+            "vault released view unavailable: {}",
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("malformed response")
+        )));
+    }
+    match v
+        .get("output")
+        .and_then(Value::as_str)
+        .map(norm_hex)
+        .as_deref()
+    {
+        Some("00") => Ok(false),
+        Some("01") => Ok(true),
+        _ => Err(ViewError::Malformed(
+            "vault released view returned malformed output".into(),
+        )),
+    }
+}
+
+/// Is `burn_id` released with at least `min_confs` confirmations? Uses the vault's
+/// `released` view. Since `bbc_call` reads the current tip, a positive view is compared
+/// with the short unconfirmed tail. Only if the view is unavailable does it scan logs,
+/// and then only the last `BBC_RELEASE_LOOKBACK_BLOCKS` confirmed blocks.
+fn burn_released(
+    url: &str,
+    vault: &str,
+    burn_id_hex: &str,
+    best: u64,
+    min_confs: u64,
+) -> Result<Released, String> {
+    let min_confs = min_confs.max(MIN_CONFIRMATIONS_FLOOR);
+    let Some(tip) = best.checked_sub(min_confs.saturating_sub(1)) else {
+        return Ok(Released::No);
+    };
+    let lookback = release_lookback()?;
+    match released_view(url, vault, burn_id_hex) {
+        Ok(false) => return Ok(Released::No),
+        Ok(true) => {
+            let after = rpc(url, "bbc_chainInfo", json!({}))?;
+            let end = after
+                .get("best_height")
+                .and_then(Value::as_u64)
+                .ok_or("chainInfo: no best_height")?;
+            if end < best {
+                return Ok(Released::Unknown);
+            }
+            let from = tip.checked_add(1).ok_or("height overflow")?;
+            let width = end.saturating_sub(from).saturating_add(1);
+            if width > lookback.max(min_confs) {
+                return Ok(Released::Unknown);
+            }
+            return match find_release_log(url, vault, burn_id_hex, from, end)? {
+                Err(()) => Ok(Released::Unknown),
+                Ok(Some(height)) => {
+                    if end.saturating_sub(height).saturating_add(1) >= min_confs {
+                        Ok(Released::Yes)
+                    } else {
+                        Ok(Released::No)
+                    }
+                }
+                Ok(None) => match released_view(url, vault, burn_id_hex) {
+                    Ok(true) => Ok(Released::Yes),
+                    Ok(false) => Ok(Released::No),
+                    Err(ViewError::Unavailable(e) | ViewError::Malformed(e)) => Err(e),
+                },
+            };
+        }
+        Err(ViewError::Malformed(e)) => return Err(e),
+        Err(ViewError::Unavailable(e)) => {
+            eprintln!("{e}; using bounded log scan");
+        }
+    }
+
+    let from = tip.saturating_sub(lookback.saturating_sub(1));
+    match find_release_log(url, vault, burn_id_hex, from, tip)? {
+        Err(()) => Ok(Released::Unknown),
+        Ok(Some(_)) => Ok(Released::Yes),
+        Ok(None) if from == 0 => Ok(Released::No),
+        Ok(None) => Ok(Released::Unknown),
     }
 }
 
@@ -440,11 +619,10 @@ fn check_tx(
     min_confs: u64,
     released: &dyn Fn() -> Result<Released, String>,
 ) -> Result<Option<Outcome>, String> {
-    let tx = match rpc(url, "bbc_getTransaction", json!({"txid": txid})) {
-        Ok(v) => v,
-        // Unknown to the node (not yet propagated, dropped, or reorged out): keep waiting;
-        // the caller decides from valid_until.
-        Err(_) => return Ok(None),
+    // Unknown to the node (not yet propagated, dropped, or reorged out): keep waiting.
+    // Other errors are returned so the caller logs them and keeps waiting as well.
+    let Some(tx) = lookup_tx(url, txid)? else {
+        return Ok(None);
     };
     let Some(height) = tx.get("height").and_then(Value::as_u64) else {
         return Ok(None);
@@ -467,18 +645,56 @@ fn check_tx(
     }
 }
 
-fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let yes = argv.iter().any(|a| a == "--yes");
-    let positional: Vec<&String> = argv.iter().filter(|a| !a.starts_with("--")).collect();
-    if positional.len() != 1 || argv.iter().any(|a| a.starts_with("--") && a != "--yes") {
-        fail(
-            2,
-            "usage: bbc-bridge-signer <release-payload-hex> | pause --yes | unpause --yes",
+/// CW-3: parse CLI arguments. `--manual <payload>` is an explicit operator release and,
+/// like pause/unpause, needs `--yes`. The plain `<payload>` form stays available to the
+/// relayer. Returns (call, manual).
+fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
+    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes";
+    let bad = || (2, usage.to_string());
+    let mut yes = false;
+    let mut manual = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for a in argv {
+        match a.as_str() {
+            "--yes" if !yes => yes = true,
+            "--manual" if !manual => manual = true,
+            x if x.starts_with("--") => return Err(bad()),
+            x => positional.push(x.trim()),
+        }
+    }
+    let [arg] = positional.as_slice() else {
+        return Err(bad());
+    };
+    let call = parse_call(arg).map_err(|e| (2, e.to_string()))?;
+    if manual {
+        if call.entry != "release" {
+            return Err((2, "--manual requires a release payload".into()));
+        }
+        let amount = call
+            .args
+            .get(64..80)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .map(u128::from_le_bytes)
+            .unwrap_or(0);
+        if amount > 100 * 1_000_000_000_000_000_000 {
+            return Err((2, "manual release amount exceeds 100 BBC".into()));
+        }
+        eprintln!(
+            "manual release: burn_id {} recipient {} amount_base_units {}",
+            hex::encode(call.args.get(..32).unwrap_or(&[])),
+            hex::encode(call.args.get(32..64).unwrap_or(&[])),
+            amount
         );
     }
-    let call = parse_call(positional.first().map(|s| s.trim()).unwrap_or(""))
-        .unwrap_or_else(|e| fail(2, e));
+    if (manual || call.entry != "release") && !yes {
+        return Err((EXIT_NEEDS_YES, format!("manual {} needs --yes", call.entry)));
+    }
+    Ok((call, manual))
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (call, _manual) = parse_args(&argv).unwrap_or_else(|(code, e)| fail(code, &e));
 
     let network_name = env_or("BBC_NETWORK", "mainnet");
     let network = match network_name.as_str() {
@@ -515,16 +731,8 @@ fn main() {
         .unwrap_or_else(|_| fail(2, "bad CONFIRM_POLL_SECS"))
         .max(1);
 
-    // Manual pause/unpause broadcasts only with an explicit --yes (M-3).
-    if call.entry != "release" && !yes {
-        fail(
-            EXIT_NEEDS_YES,
-            &format!(
-                "manual {} needs --yes (network {network_name}, vault {vault_str})",
-                call.entry
-            ),
-        );
-    }
+    // Validate the fallback bound before loading the key or signing anything.
+    release_lookback().unwrap_or_else(|e| fail(2, &e));
 
     let kp = load_key();
     let me = sign::address(&kp);
@@ -682,11 +890,7 @@ fn main() {
         }
         if std::time::Instant::now() >= deadline {
             // If it can no longer be included and never was, it is a retryable failure.
-            if let Ok(tip) = rpc(&url, "bbc_chainInfo", json!({}))
-                && let Some(h) = tip.get("best_height").and_then(Value::as_u64)
-                && h > valid_until
-                && rpc(&url, "bbc_getTransaction", json!({"txid": txid})).is_err()
-            {
+            if tx_expired_unknown(&url, &txid, valid_until, chain_id, &pin_genesis) {
                 if matches!(released(), Ok(Released::Yes)) {
                     println!("release_status already_released");
                     return;
@@ -840,5 +1044,381 @@ mod tests {
             topic_hex("VaultReleased"),
             format!("{}{}", hex::encode("VaultReleased"), "0".repeat(64 - 26))
         );
+    }
+
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type Handler = dyn Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync + 'static;
+
+    struct FakeNode {
+        url: String,
+        state: Arc<Mutex<Box<Handler>>>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeNode {
+        fn new(h: impl Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/rpc", listener.local_addr().unwrap());
+            let state: Arc<Mutex<Box<Handler>>> = Arc::new(Mutex::new(Box::new(h)));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (st, cl, sp) = (state.clone(), calls.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    if sp.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut conn) = conn else { continue };
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string();
+                    let params = req.get("params").cloned().unwrap_or(Value::Null);
+                    cl.lock().unwrap().push((method.clone(), params.clone()));
+                    let reply = (st.lock().unwrap())(&method, &params);
+                    if let Some((status, v)) = reply {
+                        let body = v.to_string();
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                }
+            });
+            Self {
+                url,
+                state,
+                calls,
+                stop,
+            }
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+    }
+
+    impl Drop for FakeNode {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let addr = self
+                .url
+                .strip_prefix("http://")
+                .unwrap()
+                .split('/')
+                .next()
+                .unwrap();
+            let _ = TcpStream::connect(addr);
+        }
+    }
+
+    fn ok(result: Value) -> Option<(u16, Value)> {
+        Some((200, json!({"jsonrpc":"2.0","id":1,"result":result})))
+    }
+
+    fn not_found() -> Option<(u16, Value)> {
+        Some((
+            200,
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":"not found"}}),
+        ))
+    }
+
+    fn chain(best: u64) -> Value {
+        json!({"chain_id": MAINNET_CHAIN_ID, "genesis_id": MAINNET_GENESIS_ID, "best_height": best})
+    }
+
+    #[test]
+    fn cw1_only_explicit_not_found_means_unknown_transaction() {
+        let txid = "11".repeat(32);
+        let node = FakeNode::new(|m, _| match m {
+            "bbc_chainInfo" => ok(chain(2000)),
+            _ => not_found(),
+        });
+        let check = |n: &FakeNode| {
+            tx_expired_unknown(&n.url, &txid, 1000, MAINNET_CHAIN_ID, MAINNET_GENESIS_ID)
+        };
+        assert_eq!(lookup_tx(&node.url, &txid).unwrap(), None);
+        assert!(check(&node));
+        assert!(!tx_expired_unknown(
+            &node.url,
+            &txid,
+            2000,
+            MAINNET_CHAIN_ID,
+            MAINNET_GENESIS_ID
+        ));
+        assert!(!tx_expired_unknown(
+            &node.url,
+            &txid,
+            1000,
+            MAINNET_CHAIN_ID,
+            &"00".repeat(32)
+        ));
+
+        let nf = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32004,"message":"not found"}});
+        let failures: Vec<Option<(u16, Value)>> = vec![
+            None, // connection closed without a response
+            Some((500, nf.clone())),
+            Some((503, json!({}))),
+            Some((
+                200,
+                json!({"error":{"code":-32007,"message":"unavailable"}}),
+            )),
+            Some((200, json!({"error":{"code":-32008,"message":"not found"}}))),
+            Some((200, json!({"error":{"message":"not found"}}))),
+            Some((
+                200,
+                json!({"result":null,"error":{"code":-32004,"message":"not found"}}),
+            )),
+            Some((200, json!({"result":null}))),
+            Some((200, json!({}))),
+            Some((200, json!({"result":{"height":"bad"}}))),
+        ];
+        for f in failures {
+            let label = format!("{f:?}");
+            *node.state.lock().unwrap() = Box::new(move |m, _| match m {
+                "bbc_chainInfo" => ok(chain(2000)),
+                _ => f.clone(),
+            });
+            assert!(lookup_tx(&node.url, &txid).is_err(), "{label}");
+            assert!(!check(&node), "{label}");
+            assert!(
+                check_tx(&node.url, &txid, 120, &|| Ok(Released::No)).is_err(),
+                "{label}"
+            );
+        }
+
+        *node.state.lock().unwrap() = Box::new(|m, _| match m {
+            "bbc_chainInfo" => ok(chain(2000)),
+            "bbc_getReceipt" => ok(json!({"status":"success"})),
+            _ => ok(json!({"height":100,"confirmations":1901})),
+        });
+        assert!(!check(&node));
+        assert!(matches!(
+            check_tx(&node.url, &txid, 120, &|| Ok(Released::No)),
+            Ok(Some(Outcome::Confirmed))
+        ));
+
+        // Nothing listening: a connection failure is not "unknown".
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rpc", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(lookup_tx(&url, &txid).is_err());
+        assert!(!tx_expired_unknown(
+            &url,
+            &txid,
+            1000,
+            MAINNET_CHAIN_ID,
+            MAINNET_GENESIS_ID
+        ));
+    }
+
+    fn manual_payload(amount: u128) -> String {
+        let mut p = vec![1u8; 32];
+        p.extend_from_slice(&[2u8; 32]);
+        p.extend_from_slice(&amount.to_le_bytes());
+        hex::encode(p)
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cw3_manual_release_requires_confirmation() {
+        let p = manual_payload(5);
+        let e = parse_args(&args(&["--manual", &p])).err().unwrap();
+        assert_eq!(e.0, EXIT_NEEDS_YES);
+
+        let (c, manual) = parse_args(&args(&["--manual", &p, "--yes"])).unwrap();
+        assert!(manual);
+        assert_eq!(c.entry, "release");
+        assert_eq!(hex::encode(c.args), p);
+
+        // The relayer's automatic form is unchanged.
+        let (c, manual) = parse_args(&args(&[&p])).unwrap();
+        assert!(!manual);
+        assert_eq!(c.entry, "release");
+
+        assert_eq!(
+            parse_args(&args(&["pause"])).err().unwrap().0,
+            EXIT_NEEDS_YES
+        );
+        assert!(parse_args(&args(&["pause", "--yes"])).is_ok());
+        assert_eq!(
+            parse_args(&args(&["--manual", "pause", "--yes"]))
+                .err()
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            parse_args(&args(&["--manual", "--manual", &p, "--yes"]))
+                .err()
+                .unwrap()
+                .0,
+            2
+        );
+        let too_much = manual_payload(100 * 1_000_000_000_000_000_000 + 1);
+        assert_eq!(
+            parse_args(&args(&["--manual", &too_much, "--yes"]))
+                .err()
+                .unwrap()
+                .0,
+            2
+        );
+    }
+
+    fn chain_with_release(release_at: Option<u64>, legacy: Option<&'static str>) -> FakeNode {
+        FakeNode::new(move |m, p| {
+            let burn = "aa".repeat(32);
+            match m {
+                "bbc_chainInfo" => ok(chain(50_000)),
+                "bbc_call" => {
+                    assert_eq!(p["entry"], "released");
+                    assert_eq!(p["args"], burn);
+                    match legacy {
+                        Some("bad-entry") => ok(json!({"ok":false,"output":"","error":"BadEntry"})),
+                        Some("transport") => None,
+                        Some("malformed") => ok(json!({"ok":true,"output":"02"})),
+                        _ => ok(
+                            json!({"ok":true,"output": if release_at.is_some() {"01"} else {"00"}}),
+                        ),
+                    }
+                }
+                "bbc_getLogs" => {
+                    let from = p["from_height"].as_u64().unwrap();
+                    let to = p["to_height"].as_u64().unwrap();
+                    assert!(to >= from && to.saturating_sub(from) < 1000);
+                    let items: Vec<Value> = release_at
+                        .filter(|h| *h >= from && *h <= to)
+                        .map(|h| json!({"height":h,"data":format!("{burn}{}", "00".repeat(48))}))
+                        .into_iter()
+                        .collect();
+                    ok(json!({"items":items,"next_cursor":null}))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    #[test]
+    fn cw5_released_view_preserves_confirmation_depth() {
+        let burn = "aa".repeat(32);
+        let run = |n: &FakeNode| burn_released(&n.url, "bbc1vault", &burn, 50_000, 120);
+
+        let n = chain_with_release(None, None);
+        assert_eq!(run(&n).unwrap(), Released::No);
+        assert_eq!(n.count("bbc_call"), 1);
+        assert_eq!(n.count("bbc_getLogs"), 0);
+
+        let n = chain_with_release(Some(3), None);
+        assert_eq!(run(&n).unwrap(), Released::Yes);
+        assert_eq!(n.count("bbc_getLogs"), 1);
+
+        let n = chain_with_release(Some(50_000 - 118), None);
+        assert_eq!(run(&n).unwrap(), Released::No);
+        let n = chain_with_release(Some(50_000 - 119), None);
+        assert_eq!(run(&n).unwrap(), Released::Yes);
+
+        let n = chain_with_release(Some(3), Some("malformed"));
+        assert!(run(&n).is_err());
+        assert_eq!(n.count("bbc_getLogs"), 0);
+    }
+
+    #[test]
+    fn cw5_unavailable_view_falls_back_to_bounded_logs() {
+        let burn = "aa".repeat(32);
+        let tip = 50_000 - 119;
+        for legacy in ["bad-entry", "transport"] {
+            let n = chain_with_release(Some(tip - 9_999), Some(legacy));
+            assert_eq!(
+                burn_released(&n.url, "bbc1vault", &burn, 50_000, 120).unwrap(),
+                Released::Yes
+            );
+
+            let n = chain_with_release(Some(tip - 10_000), Some(legacy));
+            assert_eq!(
+                burn_released(&n.url, "bbc1vault", &burn, 50_000, 120).unwrap(),
+                Released::Unknown
+            );
+            let calls = n.calls.lock().unwrap();
+            let logs: Vec<_> = calls
+                .iter()
+                .filter(|(m, _)| m == "bbc_getLogs")
+                .map(|(_, p)| p.clone())
+                .collect();
+            assert_eq!(logs.len(), 10);
+            assert_eq!(logs.first().unwrap()["to_height"], tip);
+            assert_eq!(logs.last().unwrap()["from_height"], tip - 9_999);
+        }
+
+        let n = chain_with_release(None, Some("bad-entry"));
+        assert_eq!(
+            burn_released(&n.url, "bbc1vault", &burn, 500, 120).unwrap(),
+            Released::No
+        );
+    }
+
+    #[test]
+    fn cw6_decrypted_seed_zeroizes_on_drop() {
+        use bbc_crypto::keystore::{KdfParams, decrypt_seed, encrypt_seed};
+        use bbc_crypto::secret::SecretSeed;
+
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+        let password = b"test-only-password";
+        let blob = encrypt_seed(
+            &SecretSeed::from_bytes([7u8; 32]),
+            password,
+            KdfParams {
+                m_cost_kib: 8 * 1024,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        )
+        .unwrap();
+        let mut seed = decrypt_seed(&blob, password).unwrap();
+        assert_zeroize_on_drop(&seed);
+        assert!(std::mem::needs_drop::<SecretSeed>());
+        assert_eq!(seed.expose(), &[7u8; 32]);
+        seed.zeroize();
+        assert_eq!(seed.expose(), &[0u8; 32]);
+
+        let kp = keypair_from_seed(decrypt_seed(&blob, password).unwrap());
+        let expected = MlDsa65Keypair::from_secret_seed(&SecretSeed::from_bytes([7u8; 32]));
+        assert_eq!(sign::address(&kp), sign::address(&expected));
     }
 }

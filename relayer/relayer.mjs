@@ -172,8 +172,34 @@ async function rpc(method, params = {}) {
   if (res.ok === false) throw new Error('BBC RPC HTTP ' + res.status);
   const text = await readCapped(res, RPC_MAX_RESPONSE_BYTES);
   const body = JSON.parse(text);
-  if (body.error) throw new Error(body.error.message);
+  if (body.error) {
+    const e = new Error(body.error.message);
+    e.rpcNotFound = body.error.code === -32004
+      && body.error.message === 'not found'
+      && body.result === undefined
+      && (body.id === undefined || body.id === 1);
+    throw e;
+  }
+  if (body.result === undefined) throw new Error(`BBC RPC ${method}: missing result`);
   return body.result;
+}
+
+// CW-1: only the node's explicit not-found error (-32004) means the transaction is unknown.
+async function getTransactionOrNull(txid) {
+  let tx;
+  try {
+    tx = await rpc('bbc_getTransaction', { txid });
+  } catch (e) {
+    if (e?.rpcNotFound === true) return null;
+    throw e;
+  }
+  if (!tx || typeof tx !== 'object' || Array.isArray(tx)) {
+    throw new Error('bbc_getTransaction: malformed response');
+  }
+  if (tx.height !== null && !Number.isSafeInteger(tx.height)) {
+    throw new Error('bbc_getTransaction: malformed height');
+  }
+  return tx;
 }
 
 const le = (b) => BigInt('0x' + (Buffer.from(b).reverse().toString('hex') || '0'));
@@ -358,7 +384,7 @@ async function pollBurns(client = evm) {
       manualReason = 'amount out of range (0, 100 BBC]';
     }
     if (manualReason) {
-      console.error('release', String(args.burnNonce), 'needs manual handling:', manualReason);
+      console.error('!!! ALERT: release', String(args.burnNonce), 'marked manual_review:', manualReason, '- see docs/MANUAL-REVIEW.md');
       state.releases[key] = {
         burnNonce: String(args.burnNonce),
         burnId: expectedId,
@@ -417,18 +443,20 @@ function parseSignerOutput(out) {
 
 const RELEASED_TOPIC = Buffer.from('VaultReleased').toString('hex').padEnd(64, '0');
 
-// True only if a VaultReleased log for this burn id is at least minConfs deep.
-async function burnReleasedConfirmed(burnId, minConfs = 120) {
-  const info = await rpc('bbc_chainInfo');
-  assertPinnedChain(info);
-  if (!Number.isSafeInteger(info.best_height)) throw new Error('bbc_chainInfo: bad best_height');
-  const tip = info.best_height - Math.max(120, minConfs) + 1;
-  if (tip < 0) return false;
-  const want = strip0x(burnId);
-  for (let hi = tip; hi >= 0; hi -= 1000) {
-    const lo = Math.max(0, hi - 999);
+// CW-5: fallback log scan is bounded. Default 10,000 confirmed blocks.
+const RELEASE_LOOKBACK = env.BBC_RELEASE_LOOKBACK_BLOCKS ? Number(env.BBC_RELEASE_LOOKBACK_BLOCKS) : 10_000;
+if (!Number.isSafeInteger(RELEASE_LOOKBACK) || RELEASE_LOOKBACK < 1 || RELEASE_LOOKBACK > 100_000) {
+  throw new Error('BBC_RELEASE_LOOKBACK_BLOCKS must be an integer from 1 to 100000');
+}
+
+// Find the height of a VaultReleased log for this burn in [from, to], or null.
+async function findReleaseLog(want, from, to) {
+  for (let hi = to; hi >= from;) {
+    const lo = Math.max(from, hi - 999);
     let cursor;
+    let pagesSeen = 0;
     do {
+      if (++pagesSeen > 1000) throw new Error('bbc_getLogs: too many pages');
       const page = await rpc('bbc_getLogs', {
         from_height: lo,
         to_height: hi,
@@ -442,11 +470,86 @@ async function burnReleasedConfirmed(burnId, minConfs = 120) {
         throw new Error('node is missing logs (unavailable_blocks)');
       }
       for (const log of page.items) {
-        if (strip0x(log.data).startsWith(want) && Number(log.height) <= tip) return true;
+        if (strip0x(log.data).startsWith(want)) {
+          const height = log.height;
+          if (!Number.isSafeInteger(height) || height < lo || height > hi) {
+            throw new Error('bbc_getLogs: release log has an invalid height');
+          }
+          return height;
+        }
       }
       cursor = page.next_cursor;
     } while (cursor);
-    if (lo === 0) break;
+    hi = lo - 1;
+  }
+  return null;
+}
+
+async function releasedView(want) {
+  const view = await rpc('bbc_call', {
+    address: vaultAddr,
+    entry: 'released',
+    args: want,
+    gas_limit: 1_000_000,
+  });
+  if (!view || view.ok !== true) {
+    throw new Error('vault released view unavailable: ' + (view?.error ?? 'malformed response'));
+  }
+  const out = typeof view.output === 'string' ? strip0x(view.output) : '';
+  if (out === '00') return false;
+  if (out === '01') return true;
+  const e = new Error('vault released view returned malformed output');
+  e.malformedView = true;
+  throw e;
+}
+
+// True only if the burn was released at least minConfs deep. Uses the vault's released view;
+// bbc_call reads the current tip, so a positive view is checked against the short unconfirmed
+// tail to make sure the release itself is deep enough. Bounded logs are the fallback.
+async function burnReleasedConfirmed(burnId, minConfs = 120) {
+  const info = await rpc('bbc_chainInfo');
+  assertPinnedChain(info);
+  if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) throw new Error('bbc_chainInfo: bad best_height');
+  const confs = Math.max(120, minConfs);
+  const tip = info.best_height - confs + 1;
+  if (tip < 0) return false;
+  const want = strip0x(burnId);
+  if (!/^[0-9a-f]{64}$/.test(want)) throw new Error('bad burn id');
+
+  let view;
+  let viewAvailable = true;
+  try {
+    view = await releasedView(want);
+  } catch (e) {
+    if (e?.malformedView) throw e;
+    viewAvailable = false;
+    console.warn('released view failed; using bounded log scan:', e.message);
+  }
+  if (viewAvailable) {
+    if (!view) return false;
+    // Read the tip again after the view so a release included between the two reads is
+    // still inside the scanned tail.
+    const after = await rpc('bbc_chainInfo');
+    assertPinnedChain(after);
+    if (!Number.isSafeInteger(after.best_height) || after.best_height < info.best_height) {
+      throw new Error('bbc_chainInfo: height changed backwards during release check');
+    }
+    const tailFrom = tip + 1;
+    const tailTo = after.best_height;
+    if (tailTo - tailFrom + 1 > Math.max(RELEASE_LOOKBACK, confs)) {
+      throw new Error('unconfirmed release window is too large');
+    }
+    const recent = await findReleaseLog(want, tailFrom, tailTo);
+    if (recent !== null) return after.best_height - recent + 1 >= confs;
+    // Not in the unconfirmed tail: the release is at or below tip, unless a reorg removed it.
+    return await releasedView(want);
+  }
+
+  const from = Math.max(0, tip - RELEASE_LOOKBACK + 1);
+  const found = await findReleaseLog(want, from, tip);
+  if (found !== null) return found <= tip;
+  if (from > 0) {
+    console.warn(`release ${want}: not found in the last ${RELEASE_LOOKBACK} confirmed blocks`);
   }
   return false;
 }
@@ -462,14 +565,12 @@ async function checkSentRelease(r) {
   let anyPending = false;
   let lastStatus = null;
   for (const txid of txids) {
-    let tx;
-    try {
-      tx = await rpc('bbc_getTransaction', { txid });
-    } catch {
-      tx = null; // unknown to the node (pending, dropped or RPC error)
-    }
+    // CW-1: any error other than an explicit not-found throws; submit() keeps the record
+    // `sent` and checks again on the next loop.
+    const tx = await getTransactionOrNull(txid);
     if (!tx || tx.height === null || tx.height === undefined) {
       const info = await rpc('bbc_chainInfo');
+      assertPinnedChain(info);
       if (r.validUntil != null && Number.isSafeInteger(info.best_height) && info.best_height > r.validUntil) {
         lastStatus = 'dropped';
         continue;
@@ -568,6 +669,22 @@ async function submit() {
   }
 }
 
+// CW-3: unresolved manual_review burns hold user funds until two operators resolve them.
+function manualReviewStatus() {
+  const count = Object.values(state.releases).filter((r) => releaseState(r) === 'manual_review').length;
+  return { count, alert: count > 0 };
+}
+
+function alertManualReview() {
+  const m = manualReviewStatus();
+  if (m.alert) {
+    console.error(
+      `!!! ALERT: ${m.count} release(s) in manual_review require 2-of-3 operator action. See docs/MANUAL-REVIEW.md !!!`,
+    );
+  }
+  return m;
+}
+
 async function submitClaims(client = evm, wallet = evmWallet) {
   if (env.SUBMIT_CLAIMS !== '1') return;
   const peerUrls = (env.PEER_URLS || '').split(',').map((u) => u.trim()).filter(Boolean);
@@ -618,7 +735,7 @@ async function submitClaims(client = evm, wallet = evmWallet) {
   }
 }
 
-export { poll, pollBurns, submit, submitClaims, sign, state, burnReleasedConfirmed };
+export { poll, pollBurns, submit, submitClaims, sign, state, burnReleasedConfirmed, manualReviewStatus, alertManualReview };
 
 const isMain = process.argv[1] && import.meta.url === (await import('node:url')).pathToFileURL(process.argv[1]).href;
 if (isMain) {
@@ -660,6 +777,7 @@ if (isMain) {
           releaseTxids: r.releaseTxids ?? [],
           receiptStatus: r.receiptStatus ?? null,
         })),
+        manualReview: manualReviewStatus(),
         releaseStateCounts: allReleases.reduce((acc, r) => {
           const st = releaseState(r);
           acc[st] = (acc[st] ?? 0) + 1;
@@ -693,6 +811,7 @@ if (isMain) {
     for (const job of [poll, pollBurns, submit, submitClaims]) {
       await job().catch((e) => console.error(job.name, e.message));
     }
+    alertManualReview();
     await new Promise((r) => setTimeout(r, 30_000));
   }
 }
