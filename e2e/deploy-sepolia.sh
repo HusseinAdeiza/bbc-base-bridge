@@ -24,9 +24,12 @@ BROADCAST=0
 [ -f "$PARAMS" ] || { echo "params file not found: $PARAMS" >&2; exit 2; }
 [ "$(cast chain-id --rpc-url "$RPC")" = "84532" ] || { echo "RPC is not Base Sepolia (84532)" >&2; exit 2; }
 
-eval "$(python3 - "$PARAMS" <<'EOF'
+# BR2-1: only values read from PARAMS may reach Forge; never inherit deployment parameters.
+unset BBC_VAULT_HEX BBC_CHAIN_ID BBC_GENESIS_ID OP1 OP2 OP3
+PARSED="$(python3 - "$PARAMS" <<'EOF'
 import json, sys, shlex
 d = json.load(open(sys.argv[1]))
+if not isinstance(d, dict): sys.exit("params must be a JSON object")
 def pick(*ks):
     for k in ks:
         if k in d and d[k] not in (None, ""):
@@ -41,17 +44,30 @@ if isinstance(ops, list) and ops and isinstance(ops[0], dict):
 missing = [n for n, v in [("vault_hex", vault), ("chain_id", cid), ("genesis", gen), ("operators", ops)] if v is None]
 if missing:
     sys.exit("params missing: " + ", ".join(missing) + " (keys present: " + ", ".join(sorted(d)) + ")")
-vault = vault if str(vault).startswith("0x") else "0x" + str(vault)
-if len(vault) != 66: sys.exit("vault_hex must be 32 bytes")
-if int(cid) != 3149922307: sys.exit("expected BBC regtest chain id 3149922307, got %s" % cid)
-if len(ops) != 3 or len({o.lower() for o in ops}) != 3: sys.exit("need 3 distinct operator EVM addresses")
+import re
+if isinstance(cid, bool) or not isinstance(cid, (int, str)):
+    sys.exit("invalid BBC chain id")
+if str(cid) == "3149922305": sys.exit("refusing BBC mainnet chain id 3149922305")
+if str(cid) != "3149922307": sys.exit("expected BBC regtest chain id 3149922307, got %s" % cid)
+if not isinstance(vault, str): sys.exit("vault_hex must be 32 bytes hex")
+vault = vault if vault.startswith("0x") else "0x" + vault
+if not re.fullmatch(r"0x[0-9a-fA-F]{64}", vault) or int(vault, 16) == 0:
+    sys.exit("vault_hex must be non-zero 32 bytes hex")
+if not isinstance(ops, list) or len(ops) != 3:
+    sys.exit("need 3 distinct operator EVM addresses")
+for o in ops:
+    if not isinstance(o, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", o) or int(o, 16) == 0:
+        sys.exit("invalid operator EVM address")
+if len({o.lower() for o in ops}) != 3: sys.exit("need 3 distinct operator EVM addresses")
 print("BBC_VAULT_HEX=" + shlex.quote(vault))
 print("BBC_CHAIN_ID=3149922307")
 print("BBC_GENESIS_ID=" + shlex.quote(str(gen)))
 for i, o in enumerate(ops, 1):
     print("OP%d=%s" % (i, shlex.quote(o)))
 EOF
-)"
+)" || { echo "invalid deployment parameters; refusing to deploy" >&2; exit 2; }
+[ -n "$PARSED" ] || { echo "parameter parser returned nothing; refusing to deploy" >&2; exit 2; }
+eval "$PARSED"
 export BBC_VAULT_HEX BBC_CHAIN_ID BBC_GENESIS_ID OP1 OP2 OP3
 export THRESHOLD=2
 export DEPLOY_TIMELOCK=true
@@ -63,6 +79,12 @@ export GUARDIAN="${GUARDIAN:-$DEPLOYER}"
 BAL="$(cast balance "$DEPLOYER" --rpc-url "$RPC")"
 echo "deployer $DEPLOYER balance $BAL wei on Base Sepolia"
 if [ "$BROADCAST" = 1 ] && [ "$BAL" = "0" ]; then echo "deployer has no Base Sepolia ETH" >&2; exit 3; fi
+
+if [ "${BBC_CHAIN_ID:-}" = "3149922305" ] || [ "${BBC_CHAIN_ID:-}" != "3149922307" ]; then
+  echo "refusing deployment: this e2e wrapper accepts only BBC regtest 3149922307" >&2
+  exit 2
+fi
+: "${BBC_VAULT_HEX:?missing vault}" "${BBC_GENESIS_ID:?missing genesis}" "${OP1:?missing OP1}" "${OP2:?missing OP2}" "${OP3:?missing OP3}"
 
 cd "$HERE/../evm"
 ARGS=(script script/DeployWrappedBBC.s.sol:DeployWrappedBBC --rpc-url "$RPC" --keystore "$DEPLOYER_KEYSTORE" --password-file "$DEPLOYER_PASSWORD_FILE")

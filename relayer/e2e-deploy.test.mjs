@@ -1,0 +1,181 @@
+// Offline tests for the Base Sepolia e2e wrappers. Uses mock cast/forge only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Interface, Wallet } from 'ethers';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const GENESIS = 'ab'.repeat(32);
+const VAULT = '0x' + 'cd'.repeat(32);
+const ADMIN = '0x' + '44'.repeat(20);
+const GUARDIAN = '0x' + '55'.repeat(20);
+const OPS = ['0x' + '11'.repeat(20), '0x' + '22'.repeat(20), '0x' + '33'.repeat(20)];
+
+function run(cmd, args, env) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { env });
+    let stdout = '', stderr = '';
+    p.stdout.on('data', (d) => { stdout += d; });
+    p.stderr.on('data', (d) => { stderr += d; });
+    const timer = setTimeout(() => p.kill('SIGKILL'), 20000);
+    p.on('error', reject);
+    p.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr, out: stdout + stderr }); });
+  });
+}
+
+async function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bbc-e2e-br2-'));
+  fs.mkdirSync(path.join(dir, 'repo/e2e'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'repo/evm'));
+  fs.mkdirSync(path.join(dir, 'repo/relayer'));
+  for (const name of fs.readdirSync(path.join(root, 'e2e'))) {
+    const src = path.join(root, 'e2e', name);
+    if (fs.statSync(src).isFile() && (name.endsWith('.sh') || name.endsWith('.mjs'))) {
+      fs.copyFileSync(src, path.join(dir, 'repo/e2e', name));
+    }
+  }
+  fs.symlinkSync(fs.realpathSync(path.join(root, 'relayer/node_modules')), path.join(dir, 'repo/relayer/node_modules'));
+  fs.copyFileSync(path.join(root, 'relayer/package.json'), path.join(dir, 'repo/relayer/package.json'));
+
+  const f = {
+    dir,
+    repo: path.join(dir, 'repo'),
+    params: { vault_hex: VAULT, bbc_chain_id: 3149922307, genesis_id: GENESIS, operator_evm: [...OPS] },
+    chain: { chain_id: 3149922307, genesis_id: GENESIS, network: 'regtest' },
+    bbcFail: false,
+    evmChain: 84532,
+    tokenChain: 3149922307,
+    tokenVault: VAULT,
+    ks: path.join(dir, 'ks.json'),
+    pw: path.join(dir, 'ks.pass'),
+    log: path.join(dir, 'forge.log'),
+    sent: 0,
+  };
+  f.wallet = Wallet.createRandom(); // throwaway test key
+  fs.writeFileSync(f.ks, JSON.stringify({ crypto: {} }), { mode: 0o600 });
+  fs.writeFileSync(f.pw, 'throwaway-test-password', { mode: 0o600 });
+
+  const bin = path.join(dir, 'home/.foundry/bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'cast'), [
+    '#!/usr/bin/env bash',
+    'case "$1" in',
+    '  chain-id) echo 84532 ;;',
+    '  wallet) echo 0x6666666666666666666666666666666666666666 ;;',
+    '  balance) echo 1000000000000000000 ;;',
+    '  *) exit 9 ;;',
+    'esac', ''
+  ].join('\n'), { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'forge'), [
+    '#!/usr/bin/env bash',
+    'printf "%s|%s|%s|%s|%s|%s|%s\\n" "$BBC_CHAIN_ID" "$BBC_VAULT_HEX" "$BBC_GENESIS_ID" "$ADMIN" "$GUARDIAN" "$TIMELOCK_DELAY" "$*" >> "$MOCK_LOG"',
+    "echo 'WrappedBBC deployed at: 0x7777777777777777777777777777777777777777'", ''
+  ].join('\n'), { mode: 0o755 });
+
+  const iface = new Interface([
+    'function bbcChainId() view returns (uint32)',
+    'function bbcVault() view returns (bytes32)',
+    'function burnNonce() view returns (uint256)',
+    'function balanceOf(address) view returns (uint256)',
+  ]);
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const requests = JSON.parse(raw);
+    const handle = (q) => {
+      let result;
+      if (q.method === 'bbc_chainInfo') {
+        if (f.bbcFail) return { jsonrpc: '2.0', id: q.id, error: { code: -32000, message: 'unavailable' } };
+        result = f.chain;
+      } else if (q.method === 'eth_chainId') result = '0x' + f.evmChain.toString(16);
+      else if (q.method === 'eth_blockNumber') result = '0x10';
+      else if (q.method === 'eth_call') {
+        const parsed = iface.parseTransaction({ data: q.params[0].data });
+        const values = {
+          bbcChainId: [f.tokenChain], bbcVault: [f.tokenVault], burnNonce: [0n], balanceOf: [10n ** 18n],
+        };
+        result = iface.encodeFunctionResult(parsed.name, values[parsed.name]);
+      } else {
+        if (q.method.startsWith('eth_send')) f.sent++;
+        return { jsonrpc: '2.0', id: q.id, error: { code: -32601, message: 'mock unsupported ' + q.method } };
+      }
+      return { jsonrpc: '2.0', id: q.id, result };
+    };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(Array.isArray(requests) ? requests.map(handle) : handle(requests)));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  f.env = (overrides = {}) => {
+    const e = {
+      PATH: process.env.PATH,
+      HOME: path.join(dir, 'home'),
+      PARAMS: path.join(dir, 'params.json'),
+      BASE_SEPOLIA_RPC: url,
+      BBC_RPC: url + '/rpc',
+      DEPLOYER_KEYSTORE: f.ks,
+      DEPLOYER_PASSWORD_FILE: f.pw,
+      ADMIN, GUARDIAN,
+      SUBMIT_CLAIMS: '0',
+      MOCK_LOG: f.log,
+      ...overrides,
+    };
+    for (const [k, v] of Object.entries(e)) if (v === undefined) delete e[k];
+    return e;
+  };
+  f.deploy = async (overrides = {}, rawParams) => {
+    fs.writeFileSync(path.join(dir, 'params.json'), rawParams ?? JSON.stringify(f.params));
+    fs.rmSync(f.log, { force: true });
+    const r = await run('/bin/bash', [path.join(f.repo, 'e2e/deploy-sepolia.sh')], f.env(overrides));
+    r.forge = fs.existsSync(f.log) ? fs.readFileSync(f.log, 'utf8') : '';
+    return r;
+  };
+  f.burn = async (overrides = {}, amount = '1000', flags = [], deployOverrides = {}) => {
+    fs.writeFileSync(path.join(f.repo, 'e2e/sepolia-deploy.json'), JSON.stringify({
+      evm_chain_id: 84532, bbc_chain_id: 3149922307, token: '0x' + '77'.repeat(20),
+      vault_hex: VAULT, bbc_genesis_id: GENESIS, ...deployOverrides,
+    }));
+    return run(process.execPath, [path.join(f.repo, 'e2e/burn.mjs'), '--bbc-to', '0x' + 'ee'.repeat(32), '--amount', amount, ...flags], f.env(overrides));
+  };
+  return f;
+}
+
+function refused(r, pattern) {
+  assert.notEqual(r.status, 0, r.out);
+  assert.equal(r.forge, '', r.out);
+  if (pattern) assert.match(r.out, pattern);
+}
+
+test('BR2-1: deploy uses only validated params and stops when parsing fails', async (t) => {
+  const f = await fixture(t);
+  const stale = { BBC_CHAIN_ID: '3149922305', BBC_VAULT_HEX: '0x' + '99'.repeat(32), BBC_GENESIS_ID: 'stale', OP1: 'stale' };
+  const ok = await f.deploy(stale);
+  assert.equal(ok.status, 0, ok.out);
+  assert.ok(ok.forge.startsWith('3149922307|' + VAULT), ok.forge);
+
+  f.params.bbc_chain_id = 3149922305;
+  refused(await f.deploy(stale), /3149922305/);
+  f.params.bbc_chain_id = 3149922306;
+  refused(await f.deploy(stale));
+  f.params.bbc_chain_id = 3149922307;
+  refused(await f.deploy(stale, '{invalid'));
+  refused(await f.deploy(stale, '[]'));
+  f.params.operator_evm = [OPS[0], OPS[0], OPS[2]];
+  refused(await f.deploy(stale));
+  f.params.operator_evm = [...OPS];
+  f.params.vault_hex = '0x' + 'zz'.repeat(32);
+  refused(await f.deploy(stale));
+  f.params.vault_hex = '0x' + '00'.repeat(32);
+  refused(await f.deploy(stale));
+});
