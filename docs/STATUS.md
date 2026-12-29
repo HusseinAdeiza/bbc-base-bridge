@@ -60,3 +60,51 @@ mainnet deploys, no hosting, no funds. Private repo.
 
 ## Known gaps
 See `docs/ROADMAP.md`.
+
+## BBC-side review fixes, round 1 (branch `cw/bbc-side-r1`, based on Techno's `base-side` @ `00e27d7`)
+
+Local branch only, not pushed. Nothing deployed. Unit tests only.
+
+Commits:
+- `0b9f01d` Vault read-only views, `burn_id` in release vote events, vendored chain crates (L-4).
+- `8f2d27f` Signer H-1/H-2/M-3/M-5/L-1, relayer H-1 state machine, chain/genesis pinning, reorg policy, H-3/L-6 burn checks, solvency monitor.
+
+| Finding | Status | Where |
+|---|---|---|
+| H-1 releases fire-and-forget | Fixed | Signer: signs `max_storage_deposit = MAX_STORAGE_DEPOSIT` (`signer/src/main.rs:596`), `DRY_RUN=1` exits 10 (`:658`), waits for inclusion and a receipt at >= 120 confirmations (`check_tx` `:437`), exit 0 only for confirmed success or a confirmed `VaultReleased` for the burn (`burn_released` `:366`); exit 5 pending, 6 included-but-failed. Relayer: `submit()` (`relayer/relayer.mjs:504`) marks done only on `confirmed` / `final_already_released`, tracks `releaseTxids`, and does not re-send while a tx is `sent` and unexpired. |
+| H-2 BBC chain id in claim digest | Contract/relayer signing: done by Techno (`3638f01`, `0566a24`); `Claim` typehash includes `uint32 bbcChainId`. BBC-side pinning fixed here | Signer `pinned_chain`/`check_pinned_chain` (`signer/src/main.rs:301`, `:321`); relayer `assertPinnedChain` (`relayer/relayer.mjs:250`). Defaults: chain id 3149922305, genesis `738bb686…91bd`; non-mainnet chain ids must set `BBC_GENESIS_ID`. Missing or different values fail closed. |
+| H-3 `bbcTo == vault` | Contract and web: Techno. BBC side fixed | Relayer burn handling records such burns (also zero `bbcTo`, bad hex) as `manual_review` with no payload, never submitted (`relayer/relayer.mjs:355`). |
+| H-4 RPC / custody isolation | Not in this round (operational, mainnet blocker) | — |
+| M-1 multi-page leak | Fixed by Techno `716c9dd` (range buffering + PoC test); kept as is | `relayer/relayer.mjs` poll loop |
+| M-2 confirmations, reorg policy, monitor | Fixed | >= 120 confirmations enforced, integer checks (`relayer/relayer.mjs` poll); `REORG_GUARD_POLICY=require` (default) or `allow-with-min-confs` (`:59`); read-only `scripts/check-solvency.mjs` (exit 1 if wBBC `totalSupply` > vault balance). Policy decision for mainnet remains the user's. |
+| M-3 file modes, pause confirmation | Signer fixed; EVM keystore done by Techno `716c9dd` | `check_private_file` (`signer/src/main.rs:208`) refuses group/other bits; `pause`/`unpause` need `--yes`, else exit 11 (`:514`). |
+| M-4 VAULT vs VAULT_HEX | Fixed by Techno `716c9dd`; added HRP vs chain id check | `relayer/relayer.mjs:79` |
+| M-5 timeouts, size caps, HTTP status | Signer fixed; relayer timeouts/status by Techno, size cap added here | Signer connect/read/write timeouts, 4 MiB cap, HTTP 200 check; relayer `readCapped` (`relayer/relayer.mjs:141`). |
+| M-6 pause governance | Techno `8b04c6f` (EVM) | — |
+| L-1 `[::1]` parsing | Fixed | `split_host` (`signer/src/main.rs:71`) |
+| L-2 day-boundary burst | Documented only | see below |
+| L-3 token name, sigs length | Techno `8b04c6f` | — |
+| L-4 unpinned path dependency | Fixed by vendoring `7e67347` | `vendor/bbc-chain/` (+ `SOURCE.md`), `signer/Cargo.toml:11-13` |
+| L-5 fsync, 404, bounded status | Fixed by Techno `716c9dd`; `/status` extended here | `relayer/relayer.mjs:670` |
+| L-6 amount range | Relayer part fixed; test shadowing is in `evm/` (Techno) | `relayer/relayer.mjs:358` |
+| UI: vault views | Added | `paused`, `daily_remaining`, `day_index` (`vault/src/lib.rs:272`, `:294`, `:303`), exported at `:310`. Call with `bbc_call`. |
+| UI: burn_id in vote event | Added | Release `VaultVote` is now 35 bytes: kind, operator, votes, burn_id[32] (`vault/src/lib.rs:211`). Pause/unpause votes stay 3 bytes. |
+| UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
+
+Vault wasm re-pinned: sha256 `26ea1231…a54a`, code hash `f305f634…2ee4`, 13,336 bytes (`scripts/expected/vault.txt`).
+Placeholder operators still compiled in, so these hashes change once real operators are set.
+
+### Daily caps are asymmetric
+The BBC vault limits **releases** (BBC paid out for burns on Base): 100 BBC per release and
+1,000 BBC per day (`block_height / 2,880`). The Base token limits **claims** (wBBC minted for
+locks on BBC): 100 wBBC per claim and 1,000 wBBC per UTC day. Locks on BBC and burns on Base
+have no daily cap of their own, so burns beyond 1,000 BBC in a day queue on the BBC side until
+the next vault day, and locks beyond 1,000 BBC in a day queue until the next UTC day on Base.
+The vault day (block height) and the token day (UTC timestamp) do not reset at the same moment.
+Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
+
+### Signer exit codes (for `RELEASE_CMD`)
+0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
+4 RPC failure · 5 pending (track the printed txid) · 6 included but failed (retryable) ·
+10 dry run, nothing sent · 11 pause/unpause without `--yes`.
+Stdout lines: `txid <hex>`, `valid_until <height>`, `release_status <status>`.
