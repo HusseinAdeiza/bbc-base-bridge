@@ -10,7 +10,7 @@
 
 | # | Condition | How it is enforced |
 |---|---|---|
-| 1 | `SUBMIT_CLAIMS=0`; users claim through `web/index.html` or a script | Default `SUBMIT_CLAIMS=0` in `.env.example`. BR1-1 (3 signatures) is also fixed. |
+| 1 | `SUBMIT_CLAIMS=0`; users claim through `web/index.html` or a script | Every e2e script requires explicit `SUBMIT_CLAIMS=0`. BR1-1 (3 signatures) is also fixed. |
 | 2 | `BBC_CHAIN_ID` explicit (regtest `3149922307`) and `BBC_GENESIS_ID` set on every relayer | Relayer refuses to start without both, and fails closed if the node omits or mismatches `chain_id` / `genesis_id` (BR1-2). Deploy script requires `BBC_CHAIN_ID` and checks `bbcChainId()`. |
 | 3 | Operator EVM keys from encrypted keystores (`0600`) only | Plaintext `OPERATOR_KEY` refused unless `ALLOW_PLAINTEXT_OPERATOR_KEY=1` (local tests only). Windows ACL check (BR1-4). |
 | 4 | No `RELEASE_CMD` until the BBC-side H-1 fix passes review | `.env.example` leaves it unset; even if set, the relayer skips it unless `ENABLE_RELEASE_CMD=1`. The burn leg stops at "relayer detected the finalized burn". |
@@ -38,25 +38,40 @@ forge test --match-contract WrappedBBCForkTest --fork-url https://sepolia.base.o
 
 ## 2. Base Sepolia Deploy
 
-Inputs come from coding wizard's `regtest-params.json`. Never put a private key on argv; use an encrypted Foundry keystore.
+Use only `e2e/deploy-sepolia.sh` for this e2e. Do not invoke the generic Forge deploy script directly.
+The wrapper reads the vault, BBC chain id, genesis and operator addresses from
+`/workspace/bbc-base-bridge-cw/e2e/regtest-params.json` (override with `PARAMS`).
+It refuses any BBC chain other than regtest 3149922307 and checks the genesis against
+`bbc_chainInfo` on `BBC_RPC` (default `http://127.0.0.1:18995/rpc`).
+It always uses threshold 2 and `DEPLOY_TIMELOCK=true`.
+
+Never put a private key on argv. The deployer keystore and its password file must both be mode 0600.
 
 ```bash
+cd /workspace/bbc-base-bridge-base
 export BASE_SEPOLIA_RPC="https://sepolia.base.org"
-export BBC_CHAIN_ID=3149922307            # REQUIRED, regtest
-export BBC_VAULT_HEX="0x..."              # vault_hex from regtest-params.json
-export OP1="0x..." OP2="0x..." OP3="0x..." # operator EVM addresses from regtest-params.json
-export THRESHOLD=2
-export ADMIN="0x..."                      # test admin (timelock proposer/executor)
-export GUARDIAN="0x..."                   # test guardian
-export DEPLOY_TIMELOCK=true
-export TIMELOCK_DELAY=60                  # 60s on Sepolia; 172800 (48h) on Mainnet
+export BBC_RPC="http://127.0.0.1:18995/rpc"
+export DEPLOYER_KEYSTORE="/home/box/.bbc-bridge-sepolia/deployer.json"
+export DEPLOYER_PASSWORD_FILE="/home/box/.bbc-bridge-sepolia/deployer.pass"
+export ADMIN="0x..."        # REQUIRED: test admin (timelock proposer/executor)
+export GUARDIAN="0x..."     # REQUIRED: separate test guardian
+export TIMELOCK_DELAY=60    # positive number of seconds; default 60 on this testnet
+export SUBMIT_CLAIMS=0      # REQUIRED
+export ENABLE_RELEASE_CMD=0
+unset RELEASE_CMD           # REQUIRED
 
-cd evm && forge script script/DeployWrappedBBC.s.sol:DeployWrappedBBC \
-  --rpc-url "$BASE_SEPOLIA_RPC" \
-  --keystore "$DEPLOYER_KEYSTORE" \
-  --password-file "$DEPLOYER_PASSWORD_FILE" \
-  --broadcast
+./e2e/deploy-sepolia.sh              # preflight and simulation only
+./e2e/deploy-sepolia.sh --broadcast  # only after security review passes
 ```
+
+The same `SUBMIT_CLAIMS` and release checks apply to `e2e/submit-claim.mjs` and `e2e/burn.mjs`.
+Start every operator relayer with `SUBMIT_CLAIMS=0`, `ENABLE_RELEASE_CMD=0`, and `RELEASE_CMD` unset.
+Use `BBC_CHAIN_ID=3149922307` and set `BBC_GENESIS_ID` to the `bbc_genesis_id` recorded in
+`e2e/sepolia-deploy.json`. After deployment, `node e2e/common.mjs` checks these settings and the
+deployed contract and genesis. Run it in the relayer environment before starting a relayer.
+
+The release state machine comes from coding wizard's BBC-side branch in the integration merge.
+This branch keeps releases disabled; do not supply `RELEASE_CMD` here.
 
 The script asserts after deploy: `decimals == 18`, `bbcChainId() == BBC_CHAIN_ID`, `bbcVault`, `threshold`, `operatorCount == 3`, all 3 `isOperator`, `DEFAULT_ADMIN_ROLE` held by the timelock and not by the admin EOA, `PAUSER_ROLE == guardian`, `!paused()`.
 
@@ -67,9 +82,19 @@ cast call "$TOKEN" "bbcVault()(bytes32)" --rpc-url "$BASE_SEPOLIA_RPC"    # must
 cast chain-id --rpc-url "$BASE_SEPOLIA_RPC"                               # must print 84532
 ```
 
-Record the token address, chain id 84532, deploy block, admin and timelock in `e2e/sepolia-deploy.json`.
+The wrapper records the token address, chain id 84532, deploy block, admin and timelock in `e2e/sepolia-deploy.json`.
 
 ---
+
+
+### Browser access to the relayers
+
+The legacy relayer endpoints never send wildcard CORS. `/status` only allows same-origin browser
+reads. `/claims/:addr` allows `https://bridge.blazarforce.net` and `https://nft.blazarforce.net`,
+without credentials. For the local regtest UI, start each relayer with `RELAYER_DEV_CORS=1` so the
+web page served by one relayer on `http://localhost:<port>` or `http://127.0.0.1:<port>` can read
+claims from the other local relayers. This flag has no effect on Base mainnet or BBC mainnet.
+Server-side clients, including `e2e/submit-claim.mjs`, do not need CORS.
 
 ## 3. End-to-End Steps
 

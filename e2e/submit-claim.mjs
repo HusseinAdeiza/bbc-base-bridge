@@ -11,6 +11,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { assertE2eConditions, checkRegtestDeployment, readE2eKeystore } from './common.mjs';
+
+assertE2eConditions();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, '../relayer/package.json'));
@@ -98,18 +101,19 @@ console.log(JSON.stringify({
 if (!broadcast) { console.log('dry run; pass --broadcast to submit'); process.exit(0); }
 
 const ks = process.env.DEPLOYER_KEYSTORE || '/home/box/.bbc-bridge-sepolia/deployer.json';
-const pw = fs.readFileSync(process.env.DEPLOYER_PASSWORD_FILE || '/home/box/.bbc-bridge-sepolia/deployer.pass', 'utf8');
+const { json: keystoreJson, password: pw } = readE2eKeystore(ks, process.env.DEPLOYER_PASSWORD_FILE || '/home/box/.bbc-bridge-sepolia/deployer.pass');
 const provider = new JsonRpcProvider(rpc, 84532);
 if ((await provider.getNetwork()).chainId !== 84532n) throw new Error('RPC is not Base Sepolia');
-const wallet = (await Wallet.fromEncryptedJson(fs.readFileSync(ks, 'utf8'), pw)).connect(provider);
+const wallet = (await Wallet.fromEncryptedJson(keystoreJson, pw)).connect(provider);
 const abi = [
   'function claim(bytes32 bbcTxId,uint32 bbcEventIndex,uint64 lockNonce,address to,uint256 amount,bytes[] sigs)',
   'function balanceOf(address) view returns (uint256)',
   'function isClaimed(bytes32,uint32) view returns (bool)',
   'function bbcChainId() view returns (uint32)',
+  'function bbcVault() view returns (bytes32)',
 ];
 const token = new Contract(deploy.token, abi, wallet);
-if (Number(await token.bbcChainId()) !== 3149922307) throw new Error('deployed bbcChainId mismatch');
+await checkRegtestDeployment({ deploy, provider, token });
 const before = await token.balanceOf(message.to);
 const tx = await token.claim(message.bbcTxId, message.bbcEventIndex, message.lockNonce, message.to, message.amount, sigs);
 const rc = await tx.wait();
