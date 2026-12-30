@@ -506,6 +506,14 @@ import { writeFileSync, chmodSync } from 'node:fs';
 const shim = '/tmp/bbc-relayer-fake-signer-' + process.pid + '.sh';
 writeFileSync(shim, '#!/bin/sh\nexec ' + process.execPath + ' /tmp/cw-fake/signer.mjs "$@"\n');
 chmodSync(shim, 0o755);
+// Stage the committed fake-signer fixture where the shim expects it, so the H-1
+// release state-machine tests are self-contained on a fresh clone.
+import { fileURLToPath } from 'node:url';
+fsSync.mkdirSync('/tmp/cw-fake', { recursive: true });
+fsSync.copyFileSync(
+  fileURLToPath(new URL('./fixtures/fake-signer.mjs', import.meta.url)),
+  '/tmp/cw-fake/signer.mjs',
+);
 
 test('H-1: dry run (exit 10) never marks a release done', async () => {
   installChainStub();
